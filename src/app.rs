@@ -99,7 +99,7 @@ impl App {
         self.draw_diagram(frame, diagram);
         self.draw_panel(frame, panel, panel_edge);
 
-        let mut keys = " ←↑↓→ move   tab next   enter pick for Claude   q close".to_string();
+        let mut keys = " ←↑↓→ move   tab next   enter pick   q close".to_string();
         if self.pixels.is_some() {
             keys.push_str(if self.is_pixel { "   m characters   +/- zoom" } else { "   m pixels" });
         }

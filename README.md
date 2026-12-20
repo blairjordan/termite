@@ -9,7 +9,7 @@ graphics protocol (kitty, Ghostty, iTerm2, WezTerm, foot), and as box-drawing
 characters everywhere else. Inside herdr, Zellij or screen it starts with
 characters, as those keep the picture from the terminal; `m` switches.
 
-    cargo install --git https://github.com/blairjordan/claude-termite
+    cargo install --git https://github.com/blairjordan/termite
     termite view examples/services.json
 
 | Key | Does |
@@ -41,9 +41,10 @@ choice of renderer; `--result file` writes `{ action, selected }` on close.
 `direction` is `TB` (top to bottom, the default) or `LR`. `kind` is free text
 that picks the colour.
 
-## The Claude Code mod
+## With Claude Code
 
-`mod/` is a Claude Code mod that gives Claude a `show` tool: asked for a
-visual, Claude sends a diagram, the viewer takes the terminal, and the node
-you pick with Enter goes back to Claude. `/termite` reopens the last diagram.
-The mod runs `termite` from the `PATH`.
+[claude-termite](https://github.com/blairjordan/claude-termite) is a Claude
+Code plugin that gives Claude a tool to open a diagram in this viewer and
+read back the node you picked. termite itself knows nothing of Claude: any
+program can write a diagram file, run `termite view --result`, and read the
+answer.
