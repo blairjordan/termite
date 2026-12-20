@@ -1,0 +1,25 @@
+{
+  "title": "Order flow",
+  "direction": "TB",
+  "nodes": [
+    { "id": "web", "label": "Web app", "kind": "client", "detail": "Browser front end. Talks only to the API gateway." },
+    { "id": "gateway", "label": "API gateway", "kind": "service", "detail": "Auth, rate limits, routing." },
+    { "id": "orders", "label": "Orders", "kind": "service" },
+    { "id": "billing", "label": "Billing", "kind": "service" },
+    { "id": "queue", "label": "order-events", "kind": "queue" },
+    { "id": "worker", "label": "Fulfilment worker", "kind": "worker" },
+    { "id": "db", "label": "orders", "kind": "table", "rows": ["id uuid PK", "user_id uuid FK", "total_cents int", "status text"] },
+    { "id": "stripe", "label": "Payments provider", "kind": "external" }
+  ],
+  "edges": [
+    { "from": "web", "to": "gateway", "label": "HTTPS" },
+    { "from": "gateway", "to": "orders" },
+    { "from": "gateway", "to": "billing" },
+    { "from": "orders", "to": "db", "label": "writes" },
+    { "from": "orders", "to": "queue", "label": "publishes" },
+    { "from": "queue", "to": "worker" },
+    { "from": "worker", "to": "db", "label": "updates" },
+    { "from": "billing", "to": "stripe" },
+    { "from": "web", "to": "stripe", "label": "card form" }
+  ]
+}

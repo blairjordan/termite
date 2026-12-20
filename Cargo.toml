@@ -1,0 +1,19 @@
+[package]
+name = "termite"
+version = "0.1.0"
+edition = "2021"
+description = "Keyboard-navigable diagrams in the terminal"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+ratatui = "0.30"
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+resvg = "0.51"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-width = "0.2"
+
+[profile.release]
+opt-level = 3
