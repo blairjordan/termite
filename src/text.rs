@@ -1,8 +1,8 @@
 //! The diagram drawn in box-drawing characters, for any terminal.
 
-use crate::layout::{clip, kind_of, label_of, rows_of, Heading, Layout};
+use crate::layout::{clip, kind_of, label_lines, rows_of, Heading, Layout};
 use crate::spec::Spec;
-use crate::theme::{kind_color, Rgb, ACCENT, EDGE, MUTED};
+use crate::theme::{hex, kind_color, Rgb, ACCENT, EDGE, MUTED};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -21,6 +21,24 @@ struct Cell {
     is_bold: bool,
     /// Which neighbours an edge joins this cell to.
     joins: u8,
+}
+
+/// Text of one colour.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Run {
+    pub text: String,
+    /// `None` is the terminal's own text colour.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "as_hex")]
+    pub color: Option<Rgb>,
+    #[serde(rename = "bold", skip_serializing_if = "std::ops::Not::not")]
+    pub is_bold: bool,
+}
+
+fn as_hex<S: serde::Serializer>(color: &Option<Rgb>, serializer: S) -> Result<S::Ok, S::Error> {
+    match color {
+        Some(color) => serializer.serialize_str(&hex(*color)),
+        None => serializer.serialize_none(),
+    }
 }
 
 pub struct Canvas {
@@ -142,24 +160,44 @@ impl Canvas {
         }
     }
 
-    /// The canvas as plain lines, for `termite print` and tests.
-    pub fn to_lines(&self) -> Vec<String> {
-        (0..self.height)
+    /// The canvas as lines of coloured runs, blank ends and edges left out.
+    pub fn to_runs(&self) -> Vec<Vec<Run>> {
+        let mut lines: Vec<Vec<Run>> = (0..self.height)
             .map(|y| {
-                let mut line = String::new();
+                let row = &self.cells[(y * self.width) as usize..((y + 1) * self.width) as usize];
+                let end = row.iter().rposition(|cell| cell.ch != ' ').map_or(0, |last| last + 1);
+                let mut line: Vec<Run> = Vec::new();
                 let mut skip = 0;
-                for x in 0..self.width {
+                for cell in &row[..end] {
                     if skip > 0 {
                         skip -= 1;
                         continue;
                     }
-                    let ch = self.cells[(y * self.width + x) as usize].ch;
-                    skip = ch.width().unwrap_or(1).saturating_sub(1);
-                    line.push(ch);
+                    skip = cell.ch.width().unwrap_or(1).saturating_sub(1);
+                    match line.last_mut() {
+                        // A space shows no colour, so it joins any run.
+                        Some(run)
+                            if cell.ch == ' '
+                                || (run.color == cell.color && run.is_bold == cell.is_bold) =>
+                        {
+                            run.text.push(cell.ch);
+                        }
+                        _ => line.push(Run {
+                            text: cell.ch.to_string(),
+                            color: cell.color,
+                            is_bold: cell.is_bold,
+                        }),
+                    }
                 }
-                line.trim_end().to_string()
+                line
             })
-            .collect()
+            .collect();
+        while lines.last().is_some_and(Vec::is_empty) {
+            lines.pop();
+        }
+        let blank = lines.iter().take_while(|line| line.is_empty()).count();
+        lines.drain(..blank);
+        lines
     }
 }
 
@@ -169,13 +207,16 @@ pub fn is_incident(spec: &Spec, edge: usize, selected: usize) -> bool {
     spec.edges[edge].from == *id || spec.edges[edge].to == *id
 }
 
-pub fn draw(spec: &Spec, layout: &Layout, selected: usize) -> Canvas {
+/// Draws the diagram, with no node marked where `selected` is `None`.
+pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
+    let is_incident =
+        |edge: usize| selected.is_some_and(|selected| is_incident(spec, edge, selected));
     let mut canvas = Canvas::new(layout.width, layout.height);
 
     // Edges of the selected node go last, so their colour wins shared cells.
     for is_lit in [false, true] {
         for route in &layout.routes {
-            if is_incident(spec, route.edge, selected) == is_lit {
+            if is_incident(route.edge) == is_lit {
                 canvas.trace(&route.corners, if is_lit { ACCENT } else { EDGE });
             }
         }
@@ -184,7 +225,7 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: usize) -> Canvas {
 
     for is_lit in [false, true] {
         for route in &layout.routes {
-            if is_incident(spec, route.edge, selected) != is_lit {
+            if is_incident(route.edge) != is_lit {
                 continue;
             }
             let ((x, y), heading) = route.arrow;
@@ -211,13 +252,13 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: usize) -> Canvas {
             y -= 1;
         }
         taken.push((x, end, y));
-        let is_lit = is_incident(spec, route.edge, selected);
+        let is_lit = is_incident(route.edge);
         canvas.write(x, y, &label, Some(if is_lit { ACCENT } else { MUTED }), false);
     }
 
     for (i, node) in spec.nodes.iter().enumerate() {
         let rect = layout.nodes[i];
-        let is_selected = i == selected;
+        let is_selected = Some(i) == selected;
         let tint = kind_color(node.kind.as_deref());
         let border = Some(if is_selected { ACCENT } else { tint });
         let [corner_a, corner_b, corner_c, corner_d, flat, side, tee_a, tee_b] = if is_selected {
@@ -248,25 +289,28 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: usize) -> Canvas {
             canvas.write(left + 2, top, &format!(" {kind} "), Some(tint), false);
         }
 
-        let label = label_of(node);
-        let width = unicode_width::UnicodeWidthStr::width(label.as_str()) as i32;
-        canvas.write(
-            left + (rect.w - width) / 2,
-            top + 1,
-            &label,
-            is_selected.then_some(ACCENT),
-            true,
-        );
+        let label = label_lines(node);
+        for (n, line) in label.iter().enumerate() {
+            let width = unicode_width::UnicodeWidthStr::width(line.as_str()) as i32;
+            canvas.write(
+                left + (rect.w - width) / 2,
+                top + 1 + n as i32,
+                line,
+                is_selected.then_some(ACCENT),
+                true,
+            );
+        }
+        let rule = top + 1 + label.len() as i32;
 
         let rows = rows_of(node);
         if !rows.is_empty() {
             for x in left + 1..right {
-                canvas.put(x, top + 2, flat, border, is_selected);
+                canvas.put(x, rule, flat, border, is_selected);
             }
-            canvas.put(left, top + 2, tee_a, border, is_selected);
-            canvas.put(right, top + 2, tee_b, border, is_selected);
+            canvas.put(left, rule, tee_a, border, is_selected);
+            canvas.put(right, rule, tee_b, border, is_selected);
             for (n, row) in rows.iter().enumerate() {
-                canvas.write(left + 2, top + 3 + n as i32, row, Some(MUTED), false);
+                canvas.write(left + 2, rule + 1 + n as i32, row, Some(MUTED), false);
             }
         }
     }
