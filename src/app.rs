@@ -148,7 +148,7 @@ impl App {
             return;
         }
 
-        let canvas = text::draw(&self.spec, &self.layout, self.selected);
+        let canvas = text::draw(&self.spec, &self.layout, Some(self.selected));
         let (cx, cy) = self.layout.nodes[self.selected].center();
         let offset = |room: i32, world: i32, focus: f32| {
             if world <= room {

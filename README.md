@@ -22,7 +22,10 @@ characters, as those keep the picture from the terminal; `m` switches.
 | `m` | switch between pixels and characters |
 
 Other commands: `termite print` writes the character drawing to standard
-output, `termite render --out file.png` writes a PNG, and `termite check` says
+output. With `--width` and `--height` it fits the room it is given: a diagram
+that is too large is turned to run the other way, then drawn with wrapped
+labels and no rows, then written as a list of links. `--json` gives the lines
+as coloured runs for another program to draw. `termite render --out file.png` writes a PNG, and `termite check` says
 whether a diagram is valid. `--mode text` or `--mode pixels` overrides the
 choice of renderer; `--result file` writes `{ action, selected }` on close.
 

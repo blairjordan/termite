@@ -1,6 +1,7 @@
 //! termite: keyboard-navigable diagrams in the terminal.
 
 mod app;
+mod fit;
 mod layout;
 mod pixels;
 mod spec;
@@ -42,6 +43,16 @@ enum Command {
         spec: String,
         #[arg(long)]
         select: Option<String>,
+        /// The columns to fit in: a diagram that is wider is turned, then drawn
+        /// with less in it, then listed.
+        #[arg(long)]
+        width: Option<usize>,
+        /// The rows to fit in, where a drawing that is short enough exists.
+        #[arg(long)]
+        height: Option<usize>,
+        /// Print `{ form, lines }`, each line a list of `{ text, color, bold }`.
+        #[arg(long)]
+        json: bool,
     },
     /// Write the diagram as a PNG.
     Render {
@@ -96,12 +107,27 @@ fn main() -> Result<()> {
             let spec = read_spec(&spec)?;
             println!("ok: {} nodes, {} edges", spec.nodes.len(), spec.edges.len());
         }
-        Command::Print { spec, select } => {
+        Command::Print { spec, select, width, height, json } => {
             let spec = read_spec(&spec)?;
-            let selected = selection(&spec, select.as_deref())?;
-            let layout = layout::compute(&spec);
-            for line in text::draw(&spec, &layout, selected).to_lines() {
-                println!("{line}");
+            let selected = match select {
+                Some(id) => Some(selection(&spec, Some(&id))?),
+                None => None,
+            };
+            let drawing = fit::fit(
+                &spec,
+                selected,
+                width.unwrap_or(usize::MAX),
+                height.unwrap_or(usize::MAX),
+            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "form": drawing.form, "lines": drawing.lines })
+                );
+            } else {
+                for line in &drawing.lines {
+                    println!("{}", line.iter().map(|run| run.text.as_str()).collect::<String>());
+                }
             }
         }
         Command::Render { spec, out, select, cell } => {

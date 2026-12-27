@@ -29,6 +29,9 @@ pub struct Node {
     /// Lines listed inside the box, such as an entity's columns.
     #[serde(default, alias = "fields")]
     pub rows: Vec<String>,
+    /// The label broken into lines, where it is drawn in less room.
+    #[serde(skip)]
+    pub lines: Vec<String>,
 }
 
 impl Node {

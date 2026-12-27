@@ -91,6 +91,16 @@ pub fn label_of(node: &Node) -> String {
     clip(node.label(), MAX_LABEL)
 }
 
+/// The label as the character renderer writes it: one line, or those of a
+/// node drawn in less room.
+pub fn label_lines(node: &Node) -> Vec<String> {
+    if node.lines.is_empty() {
+        vec![label_of(node)]
+    } else {
+        node.lines.clone()
+    }
+}
+
 pub fn rows_of(node: &Node) -> Vec<String> {
     node.rows.iter().map(|row| clip(row, MAX_ROW)).collect()
 }
@@ -105,15 +115,16 @@ pub fn kind_of(node: &Node) -> Option<String> {
 /// A node's box in cells: a border, the label, and its rows under a rule.
 fn node_size(node: &Node) -> (i32, i32) {
     let rows = rows_of(node);
+    let label = label_lines(node);
     let text = rows
         .iter()
-        .map(|row| row.width())
-        .chain([label_of(node).width()])
+        .chain(&label)
+        .map(|line| line.width())
         .max()
         .unwrap_or(0);
     let kind = kind_of(node).map_or(0, |kind| kind.width() + 6);
     let width = (text + 4).max(kind).max(7);
-    let height = 3 + if rows.is_empty() { 0 } else { rows.len() + 1 };
+    let height = 2 + label.len() + if rows.is_empty() { 0 } else { rows.len() + 1 };
     (width as i32, height as i32)
 }
 
