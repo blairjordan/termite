@@ -5,7 +5,7 @@ use crate::charts::{DotShape, Mark, Shape, Tip};
 use crate::layout::{
     clip, kind_of, label_of, label_top, loop_of, rows_of, Heading, Layout, Port, MAX_LABEL,
 };
-use crate::spec::{Direction, Spec, Stroke};
+use crate::spec::{Direction, Head, Spec, Stroke};
 use crate::text::{ink_color, is_incident};
 use crate::theme::{hex, kind_color, mix, Rgb, ACCENT, EDGE, FRAME};
 use anyhow::{anyhow, Result};
@@ -151,15 +151,24 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
                 };
                 let base = (tip.0 + along.0 * size, tip.1 + along.1 * size);
                 let half = size * 0.55;
+                let head = spec.edges[route.edge].head;
+                let mut points = vec![
+                    tip,
+                    (base.0 + across.0 * half, base.1 + across.1 * half),
+                    (base.0 - across.0 * half, base.1 - across.1 * half),
+                ];
+                if matches!(head, Head::Diamond | Head::OpenDiamond) {
+                    points.insert(2, (base.0 + along.0 * size, base.1 + along.1 * size));
+                }
+                let points: Vec<String> =
+                    points.iter().map(|(x, y)| format!("{x:.1},{y:.1}")).collect();
+                let is_open = matches!(head, Head::Triangle | Head::OpenDiamond);
                 let _ = write!(
                     out,
-                    r#"<polygon points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="{color}"/>"#,
-                    tip.0,
-                    tip.1,
-                    base.0 + across.0 * half,
-                    base.1 + across.1 * half,
-                    base.0 - across.0 * half,
-                    base.1 - across.1 * half,
+                    r#"<polygon points="{}" fill="{}" stroke="{color}" stroke-width="{:.2}"/>"#,
+                    points.join(" "),
+                    if is_open { hex(background) } else { color.clone() },
+                    if is_open { ch * 0.07 } else { 0.0 },
                 );
             }
         }

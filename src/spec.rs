@@ -74,8 +74,23 @@ impl Group {
 #[serde(rename_all = "lowercase")]
 pub enum Arrow {
     Forward,
+    Back,
     None,
     Both,
+}
+
+/// What an arrowhead looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Head {
+    #[default]
+    Arrow,
+    /// A class and the one it extends.
+    Triangle,
+    /// A whole and a part that is only its own.
+    Diamond,
+    /// A whole and a part that others may have too.
+    OpenDiamond,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
@@ -101,6 +116,8 @@ pub struct Edge {
     pub to_count: Option<String>,
     #[serde(default)]
     pub arrow: Option<Arrow>,
+    #[serde(default)]
+    pub head: Head,
     #[serde(default)]
     pub stroke: Stroke,
 }

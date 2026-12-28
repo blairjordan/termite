@@ -1,12 +1,17 @@
-//! Diagrams that are not boxes and links: each reads its own Mermaid lines and
-//! lays itself out as marks, which both renderers draw.
+//! The kinds of Mermaid diagram that have a reader of their own.
+//!
+//! State and class diagrams are read as nodes and links, and `layout` places
+//! them. The others are a `Chart`: each lays itself out as marks, which both
+//! renderers draw.
 //!
 //! What a person can select is still a node of the `Spec`, so the keys, the
 //! detail panel and `%%` comments work the same in all of them.
 
+mod class;
 mod git;
 mod pie;
 mod sequence;
+mod state;
 mod xy;
 
 use crate::layout::{Frame, Heading, Layout, Rect};
@@ -49,6 +54,8 @@ pub fn reader(name: &str, rest: &str, directives: &str) -> Option<Result<Box<dyn
     }
     Some(match name.trim_end_matches(':') {
         "sequenceDiagram" => boxed(sequence::Reader::new(rest)),
+        "stateDiagram" | "stateDiagram-v2" => boxed(state::Reader::new(rest)),
+        "classDiagram" | "classDiagram-v2" => boxed(class::Reader::new(rest)),
         "pie" => boxed(pie::Reader::new(rest)),
         "xychart-beta" | "xychart" => boxed(xy::Reader::new(rest)),
         "gitGraph" => boxed(git::Reader::new(rest, directives)),

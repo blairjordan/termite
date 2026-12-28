@@ -5,7 +5,7 @@ use crate::layout::{
     clip, kind_of, label_lines, label_top, loop_of, path_cells, rows_of, Heading, Layout, Rect, DOWN,
     LEFT, MAX_LABEL, RIGHT, UP,
 };
-use crate::spec::{Spec, Stroke};
+use crate::spec::{Head, Spec, Stroke};
 use crate::theme::{hex, kind_color, series, Rgb, ACCENT, EDGE, FRAME, MUTED};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect as Area;
@@ -393,11 +393,17 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
             }
             let color = Some(if is_lit { ACCENT } else { EDGE });
             for &((x, y), heading) in &route.arrows {
-                let head = match heading {
-                    Heading::Up => '▲',
-                    Heading::Down => '▼',
-                    Heading::Left => '◀',
-                    Heading::Right => '▶',
+                let head = match (spec.edges[route.edge].head, heading) {
+                    (Head::Arrow, Heading::Up) => '▲',
+                    (Head::Arrow, Heading::Down) => '▼',
+                    (Head::Arrow, Heading::Left) => '◀',
+                    (Head::Arrow, Heading::Right) => '▶',
+                    (Head::Triangle, Heading::Up) => '△',
+                    (Head::Triangle, Heading::Down) => '▽',
+                    (Head::Triangle, Heading::Left) => '◁',
+                    (Head::Triangle, Heading::Right) => '▷',
+                    (Head::Diamond, _) => '◆',
+                    (Head::OpenDiamond, _) => '◇',
                 };
                 canvas.put(x, y, head, color, false);
             }

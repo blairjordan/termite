@@ -14,7 +14,7 @@
 
 use crate::charts::Mark;
 use crate::groups::{Item, Rules, Tree};
-use crate::spec::{Arrow, Direction, Edge, Node, Spec, Stroke};
+use crate::spec::{Arrow, Direction, Edge, Head, Node, Spec, Stroke};
 use crate::tracks::{self, Net};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use unicode_width::UnicodeWidthStr;
@@ -264,8 +264,8 @@ impl Link {
         match (edge.arrow(), self.is_reversed) {
             (Arrow::None, _) => (false, false),
             (Arrow::Both, _) => (true, true),
-            (Arrow::Forward, false) => (false, true),
-            (Arrow::Forward, true) => (true, false),
+            (Arrow::Forward, false) | (Arrow::Back, true) => (false, true),
+            (Arrow::Forward, true) | (Arrow::Back, false) => (true, false),
         }
     }
 
@@ -296,11 +296,11 @@ impl Sides {
     fn new(spec: &Spec, links: &[Link]) -> Self {
         let count = spec.nodes.len();
         // Links that look alike where they leave a node share the way out.
-        type Leaving<'a> = (bool, bool, &'a Option<String>, Stroke, Option<usize>);
+        type Leaving<'a> = (bool, bool, &'a Option<String>, (Stroke, Head), Option<usize>);
         let mut leaving: Vec<Vec<(Leaving, Vec<usize>)>> = vec![Vec::new(); count];
         for (at, link) in links.iter().enumerate() {
             let edge = &spec.edges[link.edge];
-            let key = (link.is_reversed, link.heads(edge).0, link.counts(edge).0, edge.stroke, link.from_group);
+            let key = (link.is_reversed, link.heads(edge).0, link.counts(edge).0, (edge.stroke, edge.head), link.from_group);
             match leaving[link.from].iter_mut().find(|(other, _)| *other == key) {
                 Some((_, members)) => members.push(at),
                 None => leaving[link.from].push((key, vec![at])),
@@ -314,14 +314,14 @@ impl Sides {
             }
         }
 
-        type Arriving = (bool, bool, Stroke, Option<usize>);
+        type Arriving = (bool, bool, (Stroke, Head), Option<usize>);
         let mut arriving: Vec<Vec<(Option<Arriving>, Vec<usize>)>> = vec![Vec::new(); count];
         for (at, link) in links.iter().enumerate() {
             let edge = &spec.edges[link.edge];
             let is_plain = edge.label.is_none() && link.counts(edge).1.is_none();
             // Without a key the link has the place to itself.
             let key = (is_plain && is_alone[at])
-                .then_some((link.is_reversed, link.heads(edge).1, edge.stroke, link.to_group));
+                .then_some((link.is_reversed, link.heads(edge).1, (edge.stroke, edge.head), link.to_group));
             let shared = arriving[link.to]
                 .iter_mut()
                 .find(|(other, _)| key.is_some() && *other == key);
@@ -1685,7 +1685,8 @@ mod tests {
                         label: (pick(3) == 0).then(|| "y".repeat(1 + pick(9))),
                         from_count,
                         to_count,
-                        arrow: [None, Some(Arrow::Both), Some(Arrow::None)][pick(3)],
+                        arrow: [None, Some(Arrow::Both), Some(Arrow::None), Some(Arrow::Back)][pick(4)],
+                        head: [Head::Arrow, Head::Triangle][pick(2)],
                         stroke: [Stroke::Solid, Stroke::Dotted, Stroke::Thick][pick(3)],
                     });
                 }

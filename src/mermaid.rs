@@ -210,7 +210,7 @@ impl Reader {
             _ => match charts::reader(first, rest, &self.directives) {
                 Some(chart) => Ok(Kind::Chart(chart?)),
                 None => bail!(
-                    "termite draws `flowchart`, `erDiagram`, `sequenceDiagram`, `gitGraph`, `pie` and `xychart-beta`, and this diagram starts with `{first}`"
+                    "termite draws `flowchart`, `erDiagram`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `gitGraph`, `pie` and `xychart-beta`, and this diagram starts with `{first}`"
                 ),
             },
         }
@@ -516,6 +516,7 @@ impl Reader {
             to_count: Some(to_count.to_string()),
             arrow: Some(Arrow::None),
             stroke,
+            ..Edge::default()
         });
         Ok(())
     }
@@ -965,10 +966,12 @@ mod tests {
         let git = "gitGraph TB:\ncommit id: \"é\" tag: \"v1\"\nbranch \"b é\" order: 2\ncommit\ncheckout main\nmerge \"b é\" type: REVERSE\ncherry-pick id: \"é\"";
         let pie = "pie showData title Né\n\"a: é\" : 3.5\n\"b\" : 0";
         let xy = "xychart-beta horizontal\nx-axis \"é\" [a, \"b, é\"]\ny-axis y -5 --> 9\nbar \"é\" [1, -2]\nline [3, 4]";
-        for text in [whole, er, sequence, git, pie, xy] {
+        let state = "stateDiagram-v2\n[*] --> é : né\nstate \"B é\" as b {\n[*] --> c:::k\n}\nstate d <<choice>>\nnote right of é : x\nb --> d";
+        let class = "classDiagram\nclass é~T~ {\n<<x>>\n+né() int\n}\né \"1\" <|-- \"né\" B : z\nnamespace N {\nclass C\n}";
+        for text in [whole, er, sequence, git, pie, xy, state, class] {
             for (at, _) in text.char_indices() {
                 let _ = Spec::parse(&text[at..]);
-                let kinds = ["graph TD", "erDiagram", "sequenceDiagram", "gitGraph", "pie", "xychart-beta"];
+                let kinds = ["graph TD", "erDiagram", "stateDiagram", "classDiagram", "sequenceDiagram", "gitGraph", "pie", "xychart-beta"];
                 let texts = kinds.map(|kind| format!("{kind}\n{}", &text[at..]));
                 for text in texts.iter().map(String::as_str).chain([&text[..at]]) {
                     // What can be read can be drawn, whatever it says.
