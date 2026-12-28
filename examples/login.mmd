@@ -1,0 +1,27 @@
+sequenceDiagram
+    autonumber
+    actor user as Customer
+    participant web as Web app
+    participant api as API gateway
+    participant db as Sessions
+
+    user->>+web: Enters a password
+    web->>+api: POST /login
+    api->>db: Look up the account
+    db-->>api: Account
+    alt the password is right
+        api->>db: Store a session
+        api-->>web: 200 and a cookie
+        web-->>user: Shows the dashboard
+    else it is wrong
+        api--xweb: 401
+        web-->>user: Asks again
+    end
+    deactivate api
+    deactivate web
+    Note over api,db: Sessions end after 30 days
+    api->>api: Clears old sessions
+    api-)user: Emails a sign-in notice
+
+    %% detail api: Checks the token on every later call.
+    %% detail message 5: Written with a random id. The password is never stored here.

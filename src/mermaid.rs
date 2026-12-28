@@ -1,4 +1,5 @@
-//! Mermaid flowcharts and entity relationship diagrams, read into a `Spec`.
+//! Mermaid, read into a `Spec`: flowcharts and entity relationship diagrams
+//! here, and the others by `charts`.
 //!
 //! Mermaid has no place for the text of the detail panel, so termite reads it
 //! from comments, which every other Mermaid program skips:
@@ -8,7 +9,8 @@
 //! %% kind api: service
 //! ```
 
-use crate::spec::{Arrow, Direction, Edge, Node, Spec, Stroke};
+use crate::charts;
+use crate::spec::{Arrow, Direction, Edge, Group, Node, Spec, Stroke};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 
@@ -23,15 +25,16 @@ pub fn parse(text: &str) -> Result<Spec> {
         if line.starts_with("%%{") {
             while !line.contains("}%%") {
                 let Some((_, more)) = lines.next() else { break };
-                line = more.to_string();
+                line.push_str(more);
             }
+            reader.directives.push_str(&line);
             continue;
         }
         if let Some(comment) = line.strip_prefix("%%") {
             reader.note(comment);
             continue;
         }
-        let read = match kind {
+        let read = match &mut kind {
             None if line.is_empty() => Ok(()),
             None => reader.header(&line).map(|found| kind = Some(found)),
             Some(Kind::Flowchart) => {
@@ -42,11 +45,18 @@ pub fn parse(text: &str) -> Result<Spec> {
                 reader.flowchart(&line)
             }
             Some(Kind::Entities) => reader.entities(&line),
+            Some(Kind::Chart(_)) if reader.is_description(&line) => Ok(()),
+            Some(Kind::Chart(chart)) => {
+                // A comment may follow a step on its line.
+                chart.line(line.split(" %%").next().unwrap_or("").trim())
+            }
         };
         read.with_context(|| format!("line {}", at + 1))?;
     }
-    if kind.is_none() {
-        bail!("the text is neither JSON nor Mermaid: it has no `flowchart` or `erDiagram` line");
+    match kind {
+        None => bail!("the text is neither JSON nor Mermaid: it has no line such as `flowchart TD`"),
+        Some(Kind::Chart(chart)) => chart.finish(&mut reader.spec)?,
+        _ => {}
     }
     reader.finish()
 }
@@ -76,7 +86,7 @@ fn is_open(text: &str) -> bool {
 }
 
 /// A label as it reads: quotes, tags and Markdown marks taken off.
-fn words(text: &str) -> String {
+pub fn words(text: &str) -> String {
     let mut text = text.trim();
     for quote in ["\"", "'", "`"] {
         if text.len() >= 2 {
@@ -129,20 +139,20 @@ fn entity(text: &str) -> Option<(String, usize)> {
     Some((read.to_string(), end + 1))
 }
 
-#[derive(Clone, Copy)]
 enum Kind {
     Flowchart,
     Entities,
+    Chart(Box<dyn charts::Reader>),
 }
 
 #[derive(Default)]
 struct Reader {
     spec: Spec,
     index: HashMap<String, usize>,
-    /// The subgraphs the reader is inside, as (id, title).
-    groups: Vec<(String, String)>,
-    /// Titles of all subgraphs, for an edge that names one.
-    titles: HashMap<String, String>,
+    /// The ids of the subgraphs the reader is inside.
+    groups: Vec<String>,
+    /// The text of the `%%{ }%%` blocks.
+    directives: String,
     /// What comments and `click` lines say of a node, which may come first.
     details: Vec<(String, String)>,
     tooltips: Vec<(String, String)>,
@@ -197,18 +207,17 @@ impl Reader {
                 self.entities(rest)?;
                 Ok(Kind::Entities)
             }
-            _ => bail!(
-                "termite draws `flowchart` and `erDiagram`, and this diagram starts with `{first}`"
-            ),
+            _ => match charts::reader(first, rest, &self.directives) {
+                Some(chart) => Ok(Kind::Chart(chart?)),
+                None => bail!(
+                    "termite draws `flowchart`, `erDiagram`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `gitGraph`, `pie` and `xychart-beta`, and this diagram starts with `{first}`"
+                ),
+            },
         }
     }
 
     fn direction(&mut self, name: &str) -> Result<()> {
-        self.spec.direction = match name {
-            "" | "TB" | "TD" | "BT" | "v" | "^" => Direction::TopBottom,
-            "LR" | "RL" | ">" | "<" => Direction::LeftRight,
-            _ => bail!("\"{name}\" is not a direction"),
-        };
+        self.spec.direction = Direction::named(name)?;
         Ok(())
     }
 
@@ -242,25 +251,27 @@ impl Reader {
     }
 
     fn finish(mut self) -> Result<Spec> {
-        // An edge may name a subgraph, which is then a box of its own.
-        for node in &mut self.spec.nodes {
-            if let Some(title) = self.titles.get(&node.id) {
-                node.label.get_or_insert_with(|| title.clone());
-                node.kind.get_or_insert_with(|| "group".to_string());
-            }
-        }
+        // An edge that names a subgraph has made a node of it.
+        let groups: HashMap<String, usize> =
+            self.spec.groups.iter().enumerate().map(|(at, g)| (g.id.clone(), at)).collect();
+        self.spec.nodes.retain(|node| !groups.contains_key(&node.id));
+        self.index =
+            self.spec.nodes.iter().enumerate().map(|(at, node)| (node.id.clone(), at)).collect();
         for (id, kind) in self.classes.iter().chain(&self.kinds) {
             if let Some(&at) = self.index.get(id) {
                 self.spec.nodes[at].kind = Some(kind.clone());
             }
         }
         for (id, _) in self.details.iter().chain(&self.kinds) {
-            if !self.index.contains_key(id) {
-                bail!("a `%%` comment names \"{id}\", which is not a node id");
+            if !self.index.contains_key(id) && !groups.contains_key(id) {
+                bail!("a `%%` comment names \"{id}\", which is not the id of a node or a subgraph");
             }
         }
         for (id, detail) in &self.details {
-            let detail_of = &mut self.spec.nodes[self.index[id]].detail;
+            let detail_of = match self.index.get(id) {
+                Some(&at) => &mut self.spec.nodes[at].detail,
+                None => &mut self.spec.groups[groups[id]].detail,
+            };
             match detail_of {
                 Some(before) => *before = format!("{before}\n{detail}"),
                 None => *detail_of = Some(detail.clone()),
@@ -375,8 +386,13 @@ impl Reader {
             }
             _ => (words(title), words(title)),
         };
-        self.titles.insert(id.clone(), title.clone());
-        self.groups.push((id, title));
+        // One without a name still needs an id.
+        let id = if id.is_empty() { format!("subgraph {}", self.spec.groups.len() + 1) } else { id };
+        if !self.spec.groups.iter().any(|group| group.id == id) {
+            let parent = self.groups.last().cloned();
+            self.spec.groups.push(Group { id: id.clone(), label: Some(title), parent, detail: None });
+        }
+        self.groups.push(id);
     }
 
     /// Nodes joined with `&`, each with its shape and its class.
@@ -385,8 +401,8 @@ impl Reader {
         loop {
             let id = cursor.id()?;
             let at = self.node(&id);
-            if let Some((_, title)) = self.groups.last() {
-                self.spec.nodes[at].group.get_or_insert_with(|| title.clone());
+            if let Some(group) = self.groups.last() {
+                self.spec.nodes[at].group.get_or_insert_with(|| group.clone());
             }
             if let Some((label, kind)) = cursor.shape()? {
                 self.spec.nodes[at].label = Some(label).filter(|label| !label.is_empty());
@@ -496,6 +512,7 @@ impl Reader {
             to_count: Some(to_count.to_string()),
             arrow: Some(Arrow::None),
             stroke,
+            ..Edge::default()
         });
         Ok(())
     }
@@ -579,7 +596,7 @@ fn relationship(text: &str) -> Result<(&'static str, Stroke, &'static str)> {
 }
 
 /// The first word and what follows the blanks after it.
-fn split_word(text: &str) -> (&str, &str) {
+pub fn split_word(text: &str) -> (&str, &str) {
     let text = text.trim_start();
     match text.find(char::is_whitespace) {
         Some(at) => (&text[..at], text[at..].trim_start()),
@@ -898,9 +915,18 @@ mod tests {
             "graph LR\nsubgraph one [Back end]\n direction TB\n a --> b\n subgraph Inner\n  c\n end\nend\nd --> one",
         );
         let groups: Vec<_> = spec.nodes.iter().map(|n| n.group.as_deref()).collect();
-        assert_eq!(groups, [Some("Back end"), Some("Back end"), Some("Inner"), None, None]);
+        assert_eq!(groups, [Some("one"), Some("one"), Some("Inner"), None]);
         assert_eq!(spec.direction, Direction::LeftRight);
-        assert_eq!((spec.nodes[4].label(), spec.nodes[4].kind.as_deref()), ("Back end", Some("group")));
+        assert_eq!(spec.group("one").map(Group::label), Some("Back end"));
+        assert_eq!(spec.group("Inner").and_then(|group| group.parent.as_deref()), Some("one"));
+        assert_eq!((spec.edges[1].to.as_str(), spec.name_of("one")), ("one", "Back end"));
+    }
+
+    #[test]
+    fn a_subgraph_with_nothing_in_it_is_a_node_only_where_an_edge_names_it() {
+        let spec = read("graph TD\nsubgraph one\nend\nsubgraph two\nend\na --> two");
+        let ids: Vec<_> = spec.nodes.iter().map(|node| node.id.as_str()).collect();
+        assert_eq!((ids, spec.groups.len()), (vec!["a", "two"], 0));
     }
 
     #[test]
@@ -921,7 +947,7 @@ mod tests {
 
     #[test]
     fn what_termite_cannot_read_is_refused_with_its_line() {
-        assert!(refusal("sequenceDiagram\nA->>B: hi").contains("sequenceDiagram"));
+        assert!(refusal("journey\nA->>B: hi").contains("sequenceDiagram"));
         assert!(refusal("graph TD\na-->b\nb-->").starts_with("line 3"));
         assert!(refusal("graph TD\na[open").contains("not closed"));
         assert!(refusal("erDiagram\nA one to many B : x").contains("line 2"));
@@ -932,12 +958,23 @@ mod tests {
     fn broken_text_is_refused_and_never_panics() {
         let whole = "graph TD\na[\"é <b>x\"] -- né --> b{y}\nb -.->|z| c@{ shape: cyl }\nsubgraph s [T]\nd:::k & e\nend\nclick a \"u\" \"t\"";
         let er = "erDiagram\nA ||--o{ \"B é\" : \"x\"\nA {\n uuid id PK \"né\"\n}";
-        for text in [whole, er] {
+        let sequence = "sequenceDiagram\nautonumber\nactor é as \"Né\"\nbox #fff T\nparticipant b\nend\né->>+b: hé<br/>y\nalt x\nb--)-é: z\nelse\nNote over é,b: n\nend";
+        let git = "gitGraph TB:\ncommit id: \"é\" tag: \"v1\"\nbranch \"b é\" order: 2\ncommit\ncheckout main\nmerge \"b é\" type: REVERSE\ncherry-pick id: \"é\"";
+        let pie = "pie showData title Né\n\"a: é\" : 3.5\n\"b\" : 0";
+        let xy = "xychart-beta horizontal\nx-axis \"é\" [a, \"b, é\"]\ny-axis y -5 --> 9\nbar \"é\" [1, -2]\nline [3, 4]";
+        let state = "stateDiagram-v2\n[*] --> é : né\nstate \"B é\" as b {\n[*] --> c:::k\n}\nstate d <<choice>>\nnote right of é : x\nb --> d";
+        let class = "classDiagram\nclass é~T~ {\n<<x>>\n+né() int\n}\né \"1\" <|-- \"né\" B : z\nnamespace N {\nclass C\n}";
+        for text in [whole, er, sequence, git, pie, xy, state, class] {
             for (at, _) in text.char_indices() {
-                let _ = Spec::parse(&text[..at]);
                 let _ = Spec::parse(&text[at..]);
-                let _ = Spec::parse(&format!("graph TD\n{}", &text[at..]));
-                let _ = Spec::parse(&format!("erDiagram\n{}", &text[at..]));
+                let kinds = ["graph TD", "erDiagram", "stateDiagram", "classDiagram", "sequenceDiagram", "gitGraph", "pie", "xychart-beta"];
+                let texts = kinds.map(|kind| format!("{kind}\n{}", &text[at..]));
+                for text in texts.iter().map(String::as_str).chain([&text[..at]]) {
+                    // What can be read can be drawn, whatever it says.
+                    if let Ok(spec) = Spec::parse(text) {
+                        crate::fit::fit(&spec, Some(0), 40, 100);
+                    }
+                }
             }
         }
     }

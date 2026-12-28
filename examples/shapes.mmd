@@ -1,0 +1,19 @@
+classDiagram
+    class Shape {
+        <<interface>>
+        +area() float
+        +draw(canvas)
+    }
+    class Circle {
+        -float radius
+    }
+    class Group {
+        +List~Shape~ parts
+        +add(shape)
+    }
+    class Canvas
+    Shape <|.. Circle
+    Shape <|.. Group
+    Group "1" o-- "0..*" Shape : parts
+    Canvas <.. Shape : draws on
+    note for Group "A group may hold other groups."

@@ -1,0 +1,13 @@
+stateDiagram-v2
+    [*] --> Cart
+    Cart --> Paying : checks out
+    state Paying {
+        [*] --> Authorising
+        Authorising --> Captured : approved
+        Authorising --> Declined : refused
+    }
+    Paying --> Packed : paid
+    Paying --> Cart : gives up
+    Packed --> Shipped
+    Shipped --> [*]
+    note right of Packed : The warehouse has until 4 pm for the same day.

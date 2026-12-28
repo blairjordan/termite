@@ -1,0 +1,24 @@
+flowchart TD
+    web[Web app] --> api
+    subgraph core [Core platform]
+        api[API gateway] -->|checks| auth[Auth]
+        api --> orders[Orders service]
+        subgraph data [Data]
+            db[(Orders DB)]
+            cache[(Cache)]
+        end
+        orders -->|writes| db
+        orders --> cache
+    end
+    subgraph out [Third parties]
+        pay[Payments]
+        mail[Email]
+    end
+    orders -->|charges| pay
+    core -.->|alerts| ops[On-call]
+    pay --> mail
+
+    %% detail core: Everything we run ourselves, in one region.
+    %% detail api: Checks the token, then routes the call.
+    %% kind api: service
+    %% kind orders: service

@@ -1,5 +1,6 @@
 //! The interactive viewer: the diagram, a detail panel, and the keys.
 
+use crate::fit::{self, Fitted};
 use crate::layout::{self, Heading, Layout};
 use crate::pixels::{Painter, View, DARK};
 use crate::spec::Spec;
@@ -43,6 +44,9 @@ struct Pixels {
 struct App {
     spec: Spec,
     layout: Layout,
+    /// The diagram as characters in fewer columns than `layout` needs, and the
+    /// columns it was made for.
+    narrow: Option<(u16, Option<Fitted>)>,
     selected: usize,
     /// What the terminal said it can draw; `None` when it was not asked.
     pixels: Option<Pixels>,
@@ -56,8 +60,16 @@ fn rgb((r, g, b): Rgb) -> Color {
 }
 
 impl App {
+    /// The diagram as it is drawn now.
+    fn shown(&self) -> (&Spec, &Layout) {
+        match &self.narrow {
+            Some((_, Some(fitted))) if !self.is_pixel => (&fitted.spec, &fitted.layout),
+            _ => (&self.spec, &self.layout),
+        }
+    }
+
     fn step(&mut self, heading: Heading) {
-        if let Some(next) = layout::neighbor(&self.layout, self.selected, heading) {
+        if let Some(next) = layout::neighbor(self.shown().1, self.selected, heading) {
             self.selected = next;
         }
     }
@@ -148,8 +160,14 @@ impl App {
             return;
         }
 
-        let canvas = text::draw(&self.spec, &self.layout, Some(self.selected));
-        let (cx, cy) = self.layout.nodes[self.selected].center();
+        if self.narrow.as_ref().is_none_or(|(width, _)| *width != area.width) {
+            let is_wide = self.layout.width > area.width as i32;
+            let fitted = is_wide.then(|| fit::fit_width(&self.spec, area.width as usize)).flatten();
+            self.narrow = Some((area.width, fitted));
+        }
+        let (spec, layout) = self.shown();
+        let canvas = text::draw(spec, layout, Some(self.selected));
+        let (cx, cy) = layout.nodes[self.selected].center();
         let offset = |room: i32, world: i32, focus: f32| {
             if world <= room {
                 -(room - world) / 2
@@ -179,8 +197,9 @@ impl App {
             tag.push(Span::styled(kind.clone(), Style::new().fg(tint)));
         }
         lines.push(Line::from(tag));
-        if let Some(group) = &node.group {
-            lines.push(Line::styled(format!("in {group}"), quiet));
+        let group = node.group.as_deref().and_then(|id| self.spec.group(id));
+        if let Some(group) = group {
+            lines.push(Line::styled(format!("in {}", group.label()), quiet));
         }
         if let Some(detail) = &node.detail {
             lines.push(Line::default());
@@ -191,11 +210,12 @@ impl App {
             lines.extend(node.rows.iter().map(|row| Line::styled(format!("  {row}"), quiet)));
         }
 
-        let name = |id: &str| -> String {
-            self.spec
-                .index_of(id)
-                .map_or(id.to_string(), |i| self.spec.nodes[i].label().to_string())
-        };
+        if let Some((group, detail)) = group.and_then(|group| Some((group, group.detail.as_ref()?))) {
+            lines.push(Line::default());
+            lines.push(Line::styled(group.label(), Style::new().add_modifier(Modifier::BOLD)));
+            lines.extend(detail.lines().map(Line::raw));
+        }
+
         let mut links = Vec::new();
         for edge in &self.spec.edges {
             let (arrow, other) = if edge.from == node.id {
@@ -207,7 +227,7 @@ impl App {
             };
             let mut spans = vec![
                 Span::styled(format!("{arrow} "), Style::new().fg(rgb(ACCENT))),
-                Span::raw(name(other)),
+                Span::raw(self.spec.name_of(other)),
             ];
             for words in edge.label.iter().cloned().chain(edge.counts()) {
                 spans.push(Span::styled(format!("  {words}"), quiet));
@@ -265,7 +285,7 @@ pub fn run(spec: Spec, selected: usize, mode: Mode) -> Result<Outcome> {
     let layout = layout::compute(&spec);
     let mut terminal = ratatui::init();
     let (pixels, is_pixel) = pixels_for(mode);
-    let mut app = App { spec, layout, selected, pixels, is_pixel, trouble: None };
+    let mut app = App { spec, layout, narrow: None, selected, pixels, is_pixel, trouble: None };
 
     let outcome = loop {
         if let Err(error) = terminal.draw(|frame| app.draw(frame)) {

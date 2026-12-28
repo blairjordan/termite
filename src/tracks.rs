@@ -78,9 +78,11 @@ impl Gap {
 }
 
 /// Gives every line a track, as few as a left-to-right sweep finds.
-pub fn assign(nets: Vec<Net>) -> Gap {
-    let mut taken: BTreeSet<i32> =
-        nets.iter().flat_map(|net| net.starts.iter().chain(&net.ends)).copied().collect();
+///
+/// `borders` are the columns no line may run down.
+pub fn assign(nets: Vec<Net>, borders: &[i32]) -> Gap {
+    let columns = nets.iter().flat_map(|net| net.starts.iter().chain(&net.ends));
+    let mut taken: BTreeSet<i32> = columns.chain(borders).copied().collect();
     let mut waiting: Vec<Net> = nets.into_iter().filter(|net| !net.is_straight()).collect();
     waiting.sort_by_key(Net::span);
 
@@ -147,26 +149,26 @@ mod tests {
 
     #[test]
     fn a_straight_line_needs_no_track() {
-        let gap = assign(vec![net(&[4], &[4])]);
+        let gap = assign(vec![net(&[4], &[4])], &[]);
         assert_eq!(gap.tracks, 0);
         assert!(gap.path(4, 4).is_empty());
     }
 
     #[test]
     fn lines_apart_share_a_track_and_lines_that_overlap_do_not() {
-        assert_eq!(assign(vec![net(&[1], &[4]), net(&[8], &[12])]).tracks, 1);
-        assert_eq!(assign(vec![net(&[1], &[9]), net(&[5], &[12])]).tracks, 2);
+        assert_eq!(assign(vec![net(&[1], &[4]), net(&[8], &[12])], &[]).tracks, 1);
+        assert_eq!(assign(vec![net(&[1], &[9]), net(&[5], &[12])], &[]).tracks, 2);
     }
 
     #[test]
     fn a_line_turns_above_the_one_that_ends_on_its_column() {
-        let gap = assign(vec![net(&[1], &[8]), net(&[8], &[14])]);
+        let gap = assign(vec![net(&[1], &[8]), net(&[8], &[14])], &[]);
         assert!(gap.path(8, 14)[0].0 < gap.path(1, 8)[0].0);
     }
 
     #[test]
     fn two_lines_that_change_places_never_run_over_each_other() {
-        let gap = assign(vec![net(&[2], &[9]), net(&[9], &[2])]);
+        let gap = assign(vec![net(&[2], &[9]), net(&[9], &[2])], &[]);
         assert_eq!(gap.tracks, 3);
         let paths = [gap.path(2, 9), gap.path(9, 2)];
         assert_eq!(paths.iter().map(Vec::len).sum::<usize>(), 3);

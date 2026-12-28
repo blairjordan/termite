@@ -1,15 +1,16 @@
 //! The diagram drawn in box-drawing characters, for any terminal.
 
+use crate::charts::{DotShape, Ink, Mark, Shape, Tip};
 use crate::layout::{
-    clip, kind_of, label_lines, label_top, loop_of, rows_of, Heading, Layout, Route, DOWN, LEFT,
-    RIGHT, UP, MAX_LABEL,
+    clip, kind_of, label_lines, label_top, loop_of, path_cells, rows_of, Heading, Layout, Rect, DOWN,
+    LEFT, MAX_LABEL, RIGHT, UP,
 };
-use crate::spec::{Spec, Stroke};
-use crate::theme::{hex, kind_color, Rgb, ACCENT, EDGE, MUTED};
+use crate::spec::{Head, Spec, Stroke};
+use crate::theme::{hex, kind_color, series, Rgb, ACCENT, EDGE, FRAME, MUTED};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::Rect as Area;
 use ratatui::style::{Color, Modifier, Style};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Copy)]
 struct Cell {
@@ -107,9 +108,130 @@ impl Canvas {
         }
     }
 
-    /// Joins the cells along an edge's path.
-    fn trace(&mut self, route: &Route, stroke: Stroke, color: Rgb) {
-        for ((x, y), joins) in route.cells() {
+    fn draw_box(&mut self, rect: Rect, tint: Rgb, is_selected: bool) {
+        let border = Some(if is_selected { ACCENT } else { tint });
+        let [corner_a, corner_b, corner_c, corner_d, flat, side] = if is_selected {
+            ['┏', '┓', '┗', '┛', '━', '┃']
+        } else {
+            ['╭', '╮', '╰', '╯', '─', '│']
+        };
+        let (left, right) = (rect.x, rect.x + rect.w - 1);
+        let (top, bottom) = (rect.y, rect.y + rect.h - 1);
+        for y in top..=bottom {
+            for x in left..=right {
+                self.put(x, y, ' ', None, false);
+            }
+            self.put(left, y, side, border, is_selected);
+            self.put(right, y, side, border, is_selected);
+        }
+        for x in left + 1..right {
+            self.put(x, top, flat, border, is_selected);
+            self.put(x, bottom, flat, border, is_selected);
+        }
+        self.put(left, top, corner_a, border, is_selected);
+        self.put(right, top, corner_b, border, is_selected);
+        self.put(left, bottom, corner_c, border, is_selected);
+        self.put(right, bottom, corner_d, border, is_selected);
+    }
+
+    /// Joins the cells of a mark that is a line, before any are settled.
+    fn draw_line(&mut self, mark: &Mark, selected: Option<usize>) {
+        let color = ink_color(mark, selected).unwrap_or(EDGE);
+        if let Shape::Line { from, to, stroke } = &mark.shape {
+            self.trace(path_cells(&[*from, *to]), *stroke, color);
+        }
+    }
+
+    /// Draws all marks but the lines, which are there already.
+    fn draw_marks(&mut self, spec: &Spec, marks: &[Mark], selected: Option<usize>) {
+        for mark in marks {
+            let color = ink_color(mark, selected);
+            let is_selected = mark.node.is_some() && mark.node == selected;
+            match &mark.shape {
+                Shape::Line { .. } => {}
+                Shape::Plot { points } => {
+                    // Level at each point, and up or down half way to the
+                    // next. It stands before the bars, so it is drawn whole.
+                    let mut corners: Vec<(i32, i32)> = Vec::new();
+                    for &(x, y) in points {
+                        let y = y.floor() as i32;
+                        if let Some(&(before, height)) = corners.last() {
+                            let turn = (before + x) / 2;
+                            corners.extend([(turn, height), (turn, y)]);
+                        }
+                        corners.push((x, y));
+                    }
+                    corners.dedup();
+                    for ((x, y), joins) in path_cells(&corners) {
+                        self.put(x, y, line_char(joins, Stroke::Solid), color, false);
+                    }
+                    for &(x, y) in points {
+                        self.put(x, y.floor() as i32, '●', color, false);
+                    }
+                }
+                Shape::Text { at, text, is_bold } => {
+                    self.write(at.0, at.1, text, color, *is_bold || is_selected);
+                }
+                Shape::Head { at, way, tip } => {
+                    let head = match (tip, way) {
+                        (Tip::Cross, _) => '✕',
+                        (Tip::Open, Heading::Left) => '<',
+                        (Tip::Open, _) => '>',
+                        (Tip::Arrow, Heading::Up) => '▲',
+                        (Tip::Arrow, Heading::Down) => '▼',
+                        (Tip::Arrow, Heading::Left) => '◀',
+                        (Tip::Arrow, Heading::Right) => '▶',
+                    };
+                    self.put(at.0, at.1, head, color, false);
+                }
+                Shape::Card { rect, lines } => {
+                    let kind = mark.node.and_then(|node| spec.nodes[node].kind.as_deref());
+                    self.draw_box(*rect, kind_color(kind), is_selected);
+                    for (n, line) in lines.iter().enumerate() {
+                        let x = rect.x + (rect.w - line.width() as i32) / 2;
+                        self.write(x, rect.y + 1 + n as i32, line, color, true);
+                    }
+                }
+                Shape::Bar { x, y, length } => {
+                    let eighths = (length * 8.0).round().max(1.0) as i32;
+                    for n in 0..(eighths + 7) / 8 {
+                        let part = (eighths - 8 * n).min(8);
+                        let ch = ['▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'][part as usize - 1];
+                        self.put(x + n, *y, ch, color, false);
+                    }
+                }
+                Shape::Column { x, width, base, tip } => {
+                    let eighths = ((*base as f32 - tip) * 8.0).round() as i32;
+                    for column in *x..x + width {
+                        for n in 0..(eighths + 7).max(0) / 8 {
+                            let part = (eighths - 8 * n).min(8);
+                            let ch = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][part as usize - 1];
+                            self.put(column, base - 1 - n, ch, color, false);
+                        }
+                        // Down from the base there are only halves.
+                        let halves = (-eighths + 2).max(0) / 4;
+                        for n in 0..(halves + 1) / 2 {
+                            let ch = if halves - 2 * n >= 2 { '█' } else { '▀' };
+                            self.put(column, base + n, ch, color, false);
+                        }
+                    }
+                }
+                Shape::Dot { at, shape } => {
+                    let dot = match shape {
+                        DotShape::Round => '●',
+                        DotShape::Ring => '◉',
+                        DotShape::Square => '■',
+                        DotShape::Cross => '✖',
+                    };
+                    self.put(at.0, at.1, dot, color, is_selected);
+                }
+            }
+        }
+    }
+
+    /// Joins the cells along a path.
+    fn trace(&mut self, cells: Vec<((i32, i32), u8)>, stroke: Stroke, color: Rgb) {
+        for ((x, y), joins) in cells {
             let Some(cell) = self.cell(x, y) else { continue };
             let is_level = joins == LEFT | RIGHT;
             let is_joint = !is_level && joins != UP | DOWN;
@@ -135,7 +257,7 @@ impl Canvas {
     }
 
     /// Copies the part of the canvas at `(left, top)` into `area`.
-    pub fn blit(&self, buffer: &mut Buffer, area: Rect, left: i32, top: i32) {
+    pub fn blit(&self, buffer: &mut Buffer, area: Area, left: i32, top: i32) {
         for row in 0..area.height as i32 {
             for column in 0..area.width as i32 {
                 let (x, y) = (left + column, top + row);
@@ -202,6 +324,20 @@ impl Canvas {
     }
 }
 
+/// The colour of a mark; `None` is the terminal's own text colour.
+pub fn ink_color(mark: &Mark, selected: Option<usize>) -> Option<Rgb> {
+    if mark.node.is_some() && mark.node == selected {
+        return Some(ACCENT);
+    }
+    match mark.ink {
+        Ink::Plain => None,
+        Ink::Muted => Some(MUTED),
+        Ink::Edge => Some(EDGE),
+        Ink::Frame => Some(FRAME),
+        Ink::Series(at) => Some(series(at)),
+    }
+}
+
 /// Whether an edge touches the selected node.
 pub fn is_incident(spec: &Spec, edge: usize, selected: usize) -> bool {
     let id = &spec.nodes[selected].id;
@@ -214,16 +350,41 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
         |edge: usize| selected.is_some_and(|selected| is_incident(spec, edge, selected));
     let mut canvas = Canvas::new(layout.width, layout.height);
 
+    // Borders of groups go first: a line that crosses one is drawn whole.
+    for frame in &layout.frames {
+        let Rect { x, y, w, h } = frame.rect;
+        let (right, bottom) = (x + w - 1, y + h - 1);
+        for column in x..=right {
+            canvas.put(column, y, '─', Some(FRAME), false);
+            canvas.put(column, bottom, '─', Some(FRAME), false);
+        }
+        for row in y..=bottom {
+            canvas.put(x, row, '│', Some(FRAME), false);
+            canvas.put(right, row, '│', Some(FRAME), false);
+        }
+        let corners = [((x, y), '┌'), ((right, y), '┐'), ((x, bottom), '└'), ((right, bottom), '┘')];
+        for ((column, row), corner) in corners {
+            canvas.put(column, row, corner, Some(FRAME), false);
+        }
+    }
+
     // Edges of the selected node go last, so their colour wins shared cells.
     for is_lit in [false, true] {
         for route in &layout.routes {
             if is_incident(route.edge) == is_lit {
                 let stroke = spec.edges[route.edge].stroke;
-                canvas.trace(route, stroke, if is_lit { ACCENT } else { EDGE });
+                canvas.trace(route.cells(), stroke, if is_lit { ACCENT } else { EDGE });
             }
         }
     }
+    for mark in layout.marks.iter().flatten() {
+        canvas.draw_line(mark, selected);
+    }
     canvas.settle_lines();
+    for frame in layout.frames.iter().filter(|frame| !frame.title.is_empty()) {
+        let (x, y) = frame.title_at;
+        canvas.write(x - 1, y, &format!(" {} ", frame.title), Some(MUTED), true);
+    }
 
     for is_lit in [false, true] {
         for route in &layout.routes {
@@ -232,11 +393,17 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
             }
             let color = Some(if is_lit { ACCENT } else { EDGE });
             for &((x, y), heading) in &route.arrows {
-                let head = match heading {
-                    Heading::Up => '▲',
-                    Heading::Down => '▼',
-                    Heading::Left => '◀',
-                    Heading::Right => '▶',
+                let head = match (spec.edges[route.edge].head, heading) {
+                    (Head::Arrow, Heading::Up) => '▲',
+                    (Head::Arrow, Heading::Down) => '▼',
+                    (Head::Arrow, Heading::Left) => '◀',
+                    (Head::Arrow, Heading::Right) => '▶',
+                    (Head::Triangle, Heading::Up) => '△',
+                    (Head::Triangle, Heading::Down) => '▽',
+                    (Head::Triangle, Heading::Left) => '◁',
+                    (Head::Triangle, Heading::Right) => '▷',
+                    (Head::Diamond, _) => '◆',
+                    (Head::OpenDiamond, _) => '◇',
                 };
                 canvas.put(x, y, head, color, false);
             }
@@ -250,34 +417,17 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
         }
     }
 
+    if let Some(marks) = &layout.marks {
+        canvas.draw_marks(spec, marks, selected);
+        return canvas;
+    }
     for (i, node) in spec.nodes.iter().enumerate() {
         let rect = layout.nodes[i];
         let is_selected = Some(i) == selected;
         let tint = kind_color(node.kind.as_deref());
-        let border = Some(if is_selected { ACCENT } else { tint });
-        let [corner_a, corner_b, corner_c, corner_d, flat, side, tee_a, tee_b] = if is_selected {
-            ['┏', '┓', '┗', '┛', '━', '┃', '┣', '┫']
-        } else {
-            ['╭', '╮', '╰', '╯', '─', '│', '├', '┤']
-        };
+        canvas.draw_box(rect, tint, is_selected);
         let (left, right) = (rect.x, rect.x + rect.w - 1);
         let (top, bottom) = (rect.y, rect.y + rect.h - 1);
-
-        for y in top..=bottom {
-            for x in left..=right {
-                canvas.put(x, y, ' ', None, false);
-            }
-            canvas.put(left, y, side, border, is_selected);
-            canvas.put(right, y, side, border, is_selected);
-        }
-        for x in left + 1..right {
-            canvas.put(x, top, flat, border, is_selected);
-            canvas.put(x, bottom, flat, border, is_selected);
-        }
-        canvas.put(left, top, corner_a, border, is_selected);
-        canvas.put(right, top, corner_b, border, is_selected);
-        canvas.put(left, bottom, corner_c, border, is_selected);
-        canvas.put(right, bottom, corner_d, border, is_selected);
 
         if let Some(kind) = kind_of(node) {
             canvas.write(left + 2, top, &format!(" {kind} "), Some(tint), false);
@@ -287,10 +437,12 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
             canvas.write(left + 2, bottom, &format!(" {own} "), Some(MUTED), false);
         }
 
+        let border = Some(if is_selected { ACCENT } else { tint });
+        let [flat, tee_a, tee_b] = if is_selected { ['━', '┣', '┫'] } else { ['─', '├', '┤'] };
         let label = label_lines(node);
         let label_at = label_top(node, &rect);
         for (n, line) in label.iter().enumerate() {
-            let width = unicode_width::UnicodeWidthStr::width(line.as_str()) as i32;
+            let width = line.width() as i32;
             canvas.write(
                 left + (rect.w - width) / 2,
                 label_at + n as i32,

@@ -4,6 +4,8 @@ pub type Rgb = (u8, u8, u8);
 
 pub const ACCENT: Rgb = (255, 196, 84);
 pub const EDGE: Rgb = (112, 122, 142);
+/// The border round a group.
+pub const FRAME: Rgb = (92, 100, 120);
 pub const MUTED: Rgb = (150, 158, 175);
 
 const PALETTE: [Rgb; 6] = [
@@ -38,6 +40,11 @@ pub fn kind_color(kind: Option<&str>) -> Rgb {
         let hash = kind.bytes().fold(7usize, |sum, byte| sum * 31 + byte as usize);
         PALETTE[hash % PALETTE.len()]
     }
+}
+
+/// One of a set of colours, such as those of the slices of a pie.
+pub fn series(at: usize) -> Rgb {
+    PALETTE[at % PALETTE.len()]
 }
 
 pub fn hex((r, g, b): Rgb) -> String {

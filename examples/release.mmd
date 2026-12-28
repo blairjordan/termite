@@ -1,0 +1,19 @@
+gitGraph
+    commit id: "init"
+    commit id: "routes"
+    branch develop
+    commit id: "mermaid"
+    commit id: "tests"
+    checkout main
+    commit id: "hotfix" type: HIGHLIGHT
+    checkout develop
+    merge main id: "sync"
+    branch charts
+    commit id: "pie"
+    commit id: "xy"
+    checkout develop
+    merge charts id: "charts in"
+    checkout main
+    merge develop id: "ship" tag: "v0.4.0"
+
+    %% detail hotfix: Fixes the crash in tmux, straight on main.

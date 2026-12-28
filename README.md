@@ -1,11 +1,12 @@
 # termite
 
-Diagrams in the terminal that you walk with the arrow keys: flows, entity
-relationship diagrams, service architectures.
+Diagrams in the terminal that you walk with the arrow keys: flows, service
+architectures, entity relationships, sequences, states, classes, git graphs and
+charts.
 
-A diagram is a Mermaid flowchart or entity relationship diagram, or a JSON file
-of nodes and edges (see `examples/`). termite lays it out in layers and draws it as pixels where the terminal has a
-graphics protocol (kitty, Ghostty, iTerm2, WezTerm, foot), and as box-drawing
+A diagram is a Mermaid file, or a JSON file of nodes and edges (see
+`examples/`). termite draws it as pixels where the terminal has a graphics
+protocol (kitty, Ghostty, iTerm2, WezTerm, foot), and as box-drawing
 characters everywhere else. Inside herdr, Zellij or screen it starts with
 characters, as those keep the picture from the terminal; `m` switches.
 
@@ -36,18 +37,30 @@ yourself:
 | `m` | switch between pixels and characters |
 
 Other commands: `termite print` writes the character drawing to standard
-output. With `--width` and `--height` it fits the room it is given: a diagram
-that is too large is turned to run the other way, then drawn with wrapped
-labels and no rows, then written as a list of links. `--json` gives the lines
-as coloured runs for another program to draw. `termite render --out file.png` writes a PNG, and `termite check` says
-whether a diagram is valid. `--mode text` or `--mode pixels` overrides the
+output. With `--width` and `--height` it fits the room it is given. A diagram
+that is too wide is turned to run the other way, drawn closer together, and has
+its wide ranks broken over several rows. Then its labels are wrapped and its
+rows left out, and only then is it written as a list. The viewer does the same
+in a narrow terminal when it draws characters. `--json` gives the lines as
+coloured runs for another program to draw. `termite render --out file.png`
+writes a PNG, and `termite check` says whether a diagram is valid. `--mode text` or `--mode pixels` overrides the
 choice of renderer; `--result file` writes
 `{ action, selected, label }` on close.
 
 ## Mermaid
 
-termite reads `flowchart` (or `graph`) and `erDiagram`. Mermaid has no place
-for the text of the detail panel, so termite takes it from comments. GitHub and
+| Diagram | Begins with | What you walk |
+| --- | --- | --- |
+| Flowchart, with subgraphs | `flowchart`, `graph` | nodes |
+| Entity relationship | `erDiagram` | entities |
+| Sequence | `sequenceDiagram` | participants, messages and notes |
+| State | `stateDiagram-v2` | states |
+| Class | `classDiagram` | classes |
+| Git graph | `gitGraph` | commits |
+| Pie, as bars | `pie` | slices |
+| XY chart | `xychart-beta` | categories |
+
+Mermaid has no place for the text of the detail panel, so termite takes it from comments. GitHub and
 every other Mermaid program skip those, and draw the same file as usual:
 
     flowchart TD
@@ -57,8 +70,9 @@ every other Mermaid program skip those, and draw the same file as usual:
         %% detail api: A second line for the same node.
         %% kind api: service
 
-- `%% detail <id>: <text>` is shown while the node is selected. An id with
-  spaces goes in double quotes. Avoid `{` and `}` in the text, as some Mermaid
+- `%% detail <id>: <text>` is shown while the node is selected. The detail of a
+  subgraph is shown for every node in it. An id with spaces may go in double
+  quotes. Avoid `{` and `}` in the text, as some Mermaid
   versions stop at them.
 - `%% kind <id>: <kind>` picks the colour. Without it the kind is the node's
   class (`api:::service`), or its shape: a cylinder is a database and a diamond
@@ -66,8 +80,14 @@ every other Mermaid program skip those, and draw the same file as usual:
 - The tooltip of a `click` line is the detail of a node that has no other, and
   so is the comment of an entity's attribute.
 
-A subgraph is not drawn: the panel says which one a node is in. `BT` is drawn as
-`TB`, and `RL` as `LR`. Colours from `style` and `classDef` are not used.
+- In a sequence diagram the messages are `message 1`, `message 2` and so on,
+  and the notes `note 1`. In a pie or an XY chart the id is the label.
+
+- A note in a state or a class diagram is shown in the panel of what it is
+  about, and not in the drawing.
+
+A `direction` inside a subgraph is not used, and neither are colours from
+`style` and `classDef`.
 
 ## JSON
 
@@ -81,13 +101,18 @@ A subgraph is not drawn: the panel says which one a node is in. `BT` is drawn as
       "edges": [{ "from": "api", "to": "orders", "label": "writes" }]
     }
 
-`direction` is `TB` (top to bottom, the default) or `LR`. `kind` is free text
+A node with a `group` is drawn in a box of that name. `groups` is a list of
+`{ id, label, parent, detail }` for those that need more than a name, and an
+edge may name a group in place of a node.
+
+`direction` is `TB` (top to bottom, the default), `LR`, `BT` or `RL`. `kind` is free text
 that picks the colour. An edge may also have:
 
 - `from_count` and `to_count`: how many there are at each end, such as `1`,
   `0..1` or `0..*`
-- `arrow`: `forward`, `none` or `both`. The default is `forward`, or `none` for
-  an edge with counts
+- `arrow`: `forward`, `back`, `none` or `both`. The default is `forward`, or
+  `none` for an edge with counts
+- `head`: `arrow` (the default), `triangle`, `diamond` or `open-diamond`
 - `stroke`: `solid` (the default), `dotted` or `thick`
 
 ## With Claude Code
