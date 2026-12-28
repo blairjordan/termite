@@ -235,15 +235,15 @@ impl Git {
     }
 
     /// Draws each commit's dot and the lines to it. `cell` turns a place along
-    /// the lanes and one across them into a cell, and `turns` gives the places
-    /// where a line leaves the lane of a commit after it, and before it.
+    /// the lanes and one across them into a cell. A line turns between lanes
+    /// `turn` cells after a commit, or before it.
     fn lines(
         &self,
         sheet: &mut Sheet,
         cell: &dyn Fn(i32, i32) -> (i32, i32),
         along: &dyn Fn(usize) -> i32,
         lane: &dyn Fn(usize) -> i32,
-        turns: (i32, i32),
+        turn: &dyn Fn(usize) -> i32,
     ) {
         for (at, commit) in self.commits.iter().enumerate() {
             for (n, &parent) in commit.parents.iter().enumerate() {
@@ -259,7 +259,7 @@ impl Git {
                 // A new branch turns off right after the commit it is made
                 // from, and a merge turns in right before the one it makes: in
                 // both cases no other commit of the lane is passed.
-                let turn = if n == 0 { start + turns.0 } else { end - turns.1 };
+                let turn = if n == 0 { start + turn(parent) } else { end - turn(at) };
                 line(cell(start, out), cell(turn, out));
                 line(cell(turn, out), cell(turn, into));
                 line(cell(turn, into), cell(end, into));
@@ -276,19 +276,30 @@ impl Git {
         let names = self.lanes.iter().map(|name| name.width()).max().unwrap_or(0) as i32;
         let labels: Vec<String> = spec.nodes.iter().map(|node| clip(node.label(), 20)).collect();
         let tag_of = |commit: &Commit| clip(&commit.tags.join(", "), 20);
-        let widths = labels.iter().zip(&self.commits);
-        let half = widths.map(|(label, commit)| label.width().max(tag_of(commit).width() + 2)).max();
-        let half = half.unwrap_or(0) as i32 / 2 + 1;
-        let step = 2 * half + 3;
+        // The cells from a commit's dot to the first one clear of its words.
+        let half: Vec<i32> = labels
+            .iter()
+            .zip(&self.commits)
+            .map(|(label, commit)| {
+                let tag = if commit.tags.is_empty() { 0 } else { tag_of(commit).width() + 2 };
+                label.width().max(tag) as i32 / 2 + 1
+            })
+            .collect();
+        let mut place = vec![names + 2 + half.first().copied().unwrap_or(0)];
+        for pair in half.windows(2) {
+            // Of two lines that turn between them, each has its own column.
+            let last = place[place.len() - 1];
+            place.push(last + pair[0] + pair[1] + 2);
+        }
         let has_tags = self.commits.iter().any(|commit| !commit.tags.is_empty());
         let height = 3 + has_tags as i32;
 
-        let along = |at: usize| names + 2 + half + step * at as i32;
+        let along = |at: usize| place[at];
         let lane = |lane: usize| height * lane as i32;
         for (n, name) in self.lanes.iter().enumerate() {
             sheet.text((0, lane(n)), name.clone(), Ink::Series(n), None);
         }
-        self.lines(&mut sheet, &|along, lane| (along, lane), &along, &lane, (half, half));
+        self.lines(&mut sheet, &|along, lane| (along, lane), &along, &lane, &|at| half[at]);
         for (at, commit) in self.commits.iter().enumerate() {
             let (x, y) = (along(at), lane(commit.lane));
             let middle = |text: &str| x - text.width() as i32 / 2;
@@ -297,7 +308,7 @@ impl Git {
                 let tag = format!("<{}>", tag_of(commit));
                 sheet.text((middle(&tag), y + 2), tag, Ink::Muted, Some(at));
             }
-            sheet.nodes[at] = Rect { x: x - half, y, w: 2 * half + 1, h: height - 1 };
+            sheet.nodes[at] = Rect { x: x - half[at], y, w: 2 * half[at] + 1, h: height - 1 };
         }
         sheet.finish()
     }
@@ -313,7 +324,7 @@ impl Git {
         let along = |at: usize| step * at as i32;
         let row = |along: i32| if is_up { step * (count - 1) - along } else { along };
         let lane = |lane: usize| 3 * lane as i32;
-        self.lines(&mut sheet, &|along, lane| (lane, row(along)), &along, &lane, (1, 1));
+        self.lines(&mut sheet, &|along, lane| (lane, row(along)), &along, &lane, &|_| 1);
 
         let left = lane(self.lanes.len());
         let room = (width.unwrap_or(i32::MAX) - left - 2).max(4);
