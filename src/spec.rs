@@ -2,9 +2,11 @@
 
 use crate::charts::Chart;
 use crate::mermaid;
-use anyhow::{bail, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::{bail, Context, Result};
+use serde::{de::Error, Deserialize, Deserializer, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub enum Direction {
@@ -61,6 +63,9 @@ pub struct Node {
     /// The id of the group the node is in.
     #[serde(default)]
     pub group: Option<String>,
+    /// The diagram the viewer opens from this node.
+    #[serde(default, deserialize_with = "read_inside", skip_serializing)]
+    pub inside: Option<Inside>,
     /// The label broken into lines, where it is drawn in less room.
     #[serde(skip)]
     pub lines: Vec<String>,
@@ -74,6 +79,51 @@ impl Node {
     pub fn label(&self) -> &str {
         self.label.as_deref().unwrap_or(&self.id)
     }
+
+    /// The label, with a sign where the node opens into a diagram: for where
+    /// it is written and has no border to put the sign on.
+    pub fn signed_label(&self) -> Cow<'_, str> {
+        match self.inside {
+            Some(_) => format!("{} {OPENS}", self.label()).into(),
+            None => self.label().into(),
+        }
+    }
+}
+
+/// The sign on a node that opens into a diagram of its own.
+pub const OPENS: &str = "[+]";
+
+#[derive(Debug, Clone)]
+pub enum Inside {
+    Diagram(Box<Spec>),
+    /// The name of a file, from the folder of the diagram that names it.
+    File(String),
+}
+
+impl Inside {
+    /// The diagram, and the folder that the files it names are in.
+    pub fn read(&self, folder: &Path) -> Result<(Spec, PathBuf)> {
+        match self {
+            Inside::Diagram(spec) => Ok((Spec::clone(spec), folder.to_path_buf())),
+            Inside::File(name) => Spec::read(&folder.join(name)),
+        }
+    }
+}
+
+/// A diagram as an object, as Mermaid, or as the name of a file.
+fn read_inside<'de, D: Deserializer<'de>>(from: D) -> std::result::Result<Option<Inside>, D::Error> {
+    Ok(match serde_json::Value::deserialize(from)? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(text) if text.contains('\n') => {
+            let spec = Spec::parse(&text).map_err(|error| D::Error::custom(format!("{error:#}")))?;
+            Some(Inside::Diagram(Box::new(spec)))
+        }
+        serde_json::Value::String(name) => Some(Inside::File(name)),
+        value => {
+            let spec = Spec::from_json(value).map_err(|error| D::Error::custom(format!("{error:#}")))?;
+            Some(Inside::Diagram(Box::new(spec)))
+        }
+    })
 }
 
 /// A box drawn round nodes, such as a Mermaid subgraph.
@@ -193,14 +243,47 @@ impl Spec {
     /// Reads a diagram written as JSON or as Mermaid.
     pub fn parse(text: &str) -> Result<Self> {
         let text = text.trim_start_matches('\u{feff}');
-        let mut spec: Spec = if text.trim_start().starts_with('{') {
-            serde_json::from_str(text)?
+        if text.trim_start().starts_with('{') {
+            serde_json::from_str::<Spec>(text)?.checked()
         } else {
-            mermaid::parse(text)?
-        };
-        spec.complete_groups()?;
-        spec.validate()?;
-        Ok(spec)
+            mermaid::parse(text)?.checked()
+        }
+    }
+
+    fn from_json(value: serde_json::Value) -> Result<Self> {
+        serde_json::from_value::<Spec>(value)?.checked()
+    }
+
+    /// Reads a diagram from a file, and says which folder it is in.
+    pub fn read(path: &Path) -> Result<(Self, PathBuf)> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let spec = Spec::parse(&text).with_context(|| path.display().to_string())?;
+        Ok((spec, path.parent().unwrap_or(Path::new("")).to_path_buf()))
+    }
+
+    fn checked(mut self) -> Result<Self> {
+        self.complete_groups()?;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Reads every file the diagram opens into, and those they open into.
+    pub fn check_files(&self, folder: &Path, seen: &mut HashSet<PathBuf>) -> Result<()> {
+        for node in &self.nodes {
+            let Some(inside) = &node.inside else { continue };
+            if let Inside::File(name) = inside {
+                // Two diagrams may open into each other.
+                let path = folder.join(name);
+                if !seen.insert(path.canonicalize().unwrap_or(path)) {
+                    continue;
+                }
+            }
+            let (spec, folder) =
+                inside.read(folder).with_context(|| format!("inside \"{}\"", node.id))?;
+            spec.check_files(&folder, seen)?;
+        }
+        Ok(())
     }
 
     /// Adds the groups that are named and not listed, and takes out those with
@@ -313,5 +396,42 @@ impl Spec {
 
     pub fn index_of(&self, id: &str) -> Option<usize> {
         self.nodes.iter().position(|node| node.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_has_a_diagram_in_a_node_as_an_object_as_mermaid_or_as_a_file() {
+        let spec = Spec::parse(
+            r#"{"nodes":[
+                {"id":"a","inside":{"nodes":[{"id":"x","inside":"pie\n\"y\" : 1"}]}},
+                {"id":"b","inside":"b.mmd"}, {"id":"c"}]}"#,
+        )
+        .unwrap();
+        let (inner, _) = spec.nodes[0].inside.as_ref().unwrap().read(Path::new("")).unwrap();
+        assert!(matches!(&inner.nodes[0].inside, Some(Inside::Diagram(pie)) if pie.chart.is_some()));
+        assert!(matches!(&spec.nodes[1].inside, Some(Inside::File(_))));
+        assert!(spec.nodes[2].inside.is_none());
+
+        let wrong = r#"{"nodes":[{"id":"a","inside":{"nodes":[],"edges":[]}}]}"#;
+        assert!(format!("{:#}", Spec::parse(wrong).unwrap_err()).contains("no nodes"));
+    }
+
+    #[test]
+    fn files_are_found_from_the_diagram_that_names_them_and_may_go_round() {
+        let folder = std::env::temp_dir().join(format!("termite-test-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("more")).unwrap();
+        std::fs::write(folder.join("top.mmd"), "graph TD\na\n%% inside a: more/deep.mmd").unwrap();
+        std::fs::write(folder.join("more/deep.mmd"), "graph TD\nb\n%% inside b: ../top.mmd").unwrap();
+        let (spec, at) = Spec::read(&folder.join("top.mmd")).unwrap();
+        let sound = spec.check_files(&at, &mut HashSet::new());
+        std::fs::remove_file(folder.join("top.mmd")).unwrap();
+        let missing = spec.check_files(&at.join("more"), &mut HashSet::new());
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(sound.is_ok(), "{sound:?}");
+        assert!(format!("{:#}", missing.unwrap_err()).contains("inside \"a\": cannot read"));
     }
 }

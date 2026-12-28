@@ -16,7 +16,14 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use spec::Spec;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+/// The allocator of musl, which the Linux releases are built with, takes twice
+/// as long to fit a diagram.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -34,7 +41,8 @@ enum Command {
         /// The id of the node selected at the start.
         #[arg(long)]
         select: Option<String>,
-        /// Where to write `{ action, selected, label }` when the viewer closes.
+        /// Where to write `{ action, selected, label, path }` when the viewer
+        /// closes; `path` names the nodes opened on the way.
         #[arg(long)]
         result: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "auto")]
@@ -54,7 +62,7 @@ enum Command {
         /// The rows to fit in, where a drawing that is short enough exists.
         #[arg(long)]
         height: Option<usize>,
-        /// Print `{ form, lines }`, each line a list of `{ text, color, bold }`.
+        /// Print `{ form, title, lines }`, each line a list of `{ text, color, bold }`.
         #[arg(long)]
         json: bool,
     },
@@ -72,14 +80,17 @@ enum Command {
 }
 
 fn read_spec(path: &str) -> Result<Spec> {
-    let text = if path == "-" {
-        let mut text = String::new();
-        std::io::stdin().read_to_string(&mut text)?;
-        text
-    } else {
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?
-    };
-    Spec::parse(&text)
+    Ok(read_with_folder(path)?.0)
+}
+
+/// The diagram, and the folder that the files it names are in.
+fn read_with_folder(path: &str) -> Result<(Spec, PathBuf)> {
+    if path != "-" {
+        return Spec::read(Path::new(path));
+    }
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text)?;
+    Ok((Spec::parse(&text)?, PathBuf::new()))
 }
 
 fn selection(spec: &Spec, select: Option<&str>) -> Result<usize> {
@@ -94,24 +105,23 @@ fn selection(spec: &Spec, select: Option<&str>) -> Result<usize> {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::View { spec, select, result, mode } => {
-            let spec = read_spec(&spec)?;
+            let (spec, folder) = read_with_folder(&spec)?;
             let selected = selection(&spec, select.as_deref())?;
-            let names: Vec<(String, String)> =
-                spec.nodes.iter().map(|node| (node.id.clone(), node.label().to_string())).collect();
-            let outcome = app::run(spec, selected, mode)?;
+            let outcome = app::run(spec, folder, selected, mode)?;
             if let Some(path) = result {
-                let (id, label) = &names[outcome.selected];
                 let answer = serde_json::json!({
                     "action": outcome.action,
-                    "selected": id,
-                    "label": label,
+                    "selected": outcome.id,
+                    "label": outcome.label,
+                    "path": outcome.path,
                 });
                 std::fs::write(&path, answer.to_string())
                     .with_context(|| format!("cannot write {}", path.display()))?;
             }
         }
         Command::Check { spec } => {
-            let spec = read_spec(&spec)?;
+            let (spec, folder) = read_with_folder(&spec)?;
+            spec.check_files(&folder, &mut HashSet::new())?;
             println!("ok: {} nodes, {} edges", spec.nodes.len(), spec.edges.len());
         }
         Command::Print { spec, select, width, height, json } => {
@@ -127,7 +137,7 @@ fn main() -> Result<()> {
                 height.unwrap_or(usize::MAX),
             );
             let text = if json {
-                serde_json::json!({ "form": drawing.form, "lines": drawing.lines }).to_string()
+                serde_json::json!({ "form": drawing.form, "title": spec.title, "lines": drawing.lines }).to_string()
             } else {
                 let lines = drawing.lines.iter();
                 let lines = lines.map(|line| line.iter().map(|run| run.text.as_str()).collect::<String>());

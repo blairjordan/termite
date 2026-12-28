@@ -93,7 +93,7 @@ fn list(spec: &Spec, selected: Option<usize>, width: usize) -> Vec<Vec<Run>> {
         if spec.chart.is_some() {
             // A step or a value, with the first thing its panel says.
             let is_selected = selected == Some(i);
-            let label = clip(node.label(), width.saturating_sub(2));
+            let label = clip(&node.signed_label(), width.saturating_sub(2));
             let room = width.saturating_sub(label.width() + 4);
             let detail = node.detail.as_deref().and_then(|detail| detail.lines().next());
             let mut line = vec![
@@ -115,7 +115,7 @@ fn list(spec: &Spec, selected: Option<usize>, width: usize) -> Vec<Vec<Run>> {
         lines.push(vec![
             run("● ".into(), Some(tint), false),
             run(
-                clip(node.label(), width.saturating_sub(2)),
+                clip(&node.signed_label(), width.saturating_sub(2)),
                 is_selected.then_some(ACCENT),
                 true,
             ),
@@ -185,8 +185,8 @@ fn ways(spec: &Spec, width: usize) -> impl Iterator<Item = Fitted> + '_ {
     }
     ways.into_iter().filter_map(move |(form, spec, room)| {
         let spec = spec();
-        let layout = layout::compute_in(&spec, room);
-        (layout.width as usize <= width).then_some(Fitted { form, spec, layout })
+        let layout = layout::compute_within(&spec, room, columns)?;
+        Some(Fitted { form, spec, layout })
     })
 }
 

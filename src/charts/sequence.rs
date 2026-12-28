@@ -287,12 +287,103 @@ impl super::Reader for Reader {
 }
 
 /// The columns text is broken at, the widest that fits being used.
-const TEXT: [i32; 8] = [48, 36, 28, 22, 17, 13, 10, 7];
+const TEXT: [i32; 6] = [48, 36, 28, 22, 17, 13];
 
 /// The blanks beside the words in a participant's box: none where text is
 /// broken as short as this.
 fn padding(text: i32) -> i32 {
     if text > 13 { 1 } else { 0 }
+}
+
+/// Columns from one lifeline to the next where the words stand beside them.
+const LANE: i32 = 3;
+
+/// When each participant is busy.
+struct Busy {
+    /// The row of the last message each sent or received.
+    heard: Vec<i32>,
+    active: Vec<Vec<i32>>,
+    /// A participant, and the rows from and to.
+    bars: Vec<(usize, i32, i32)>,
+}
+
+impl Busy {
+    fn new(actors: usize, y: i32) -> Self {
+        Busy { heard: vec![y; actors], active: vec![Vec::new(); actors], bars: Vec::new() }
+    }
+
+    fn start(&mut self, actor: usize) {
+        self.active[actor].push(self.heard[actor]);
+    }
+
+    fn stop(&mut self, actor: usize, y: i32) {
+        if let Some(start) = self.active[actor].pop() {
+            self.bars.push((actor, start, y));
+        }
+    }
+
+    /// Lifelines go under all else, and the busy stretches over them.
+    fn draw(mut self, sheet: &mut Sheet, at: &[i32], tops: &[i32], y: i32) {
+        for (actor, starts) in self.active.into_iter().enumerate() {
+            self.bars.extend(starts.into_iter().map(|start| (actor, start, y)));
+        }
+        let mut lines = Sheet::default();
+        for (actor, (&x, &top)) in at.iter().zip(tops).enumerate() {
+            lines.line((x, top), (x, y), Stroke::Solid, Ink::Frame, Some(actor));
+        }
+        for (actor, start, end) in self.bars {
+            lines.line((at[actor], start), (at[actor], end), Stroke::Thick, Ink::Edge, Some(actor));
+        }
+        sheet.marks.splice(0..0, lines.marks);
+    }
+}
+
+/// A message from one lifeline to another.
+fn send(
+    sheet: &mut Sheet,
+    (a, b): (i32, i32),
+    y: i32,
+    (stroke, tip, is_both): (Stroke, Option<Tip>, bool),
+    node: usize,
+) {
+    let toward = if a < b { 1 } else { -1 };
+    let end = if tip.is_some() { b - toward } else { b };
+    let start = if is_both { a + toward } else { a };
+    sheet.line((start, y), (end, y), stroke, Ink::Edge, Some(node));
+    let way = |is_right| if is_right { Heading::Right } else { Heading::Left };
+    if let Some(tip) = tip {
+        sheet.put(Shape::Head { at: (end, y), way: way(a < b), tip }, Ink::Edge, Some(node));
+        if is_both {
+            sheet.put(Shape::Head { at: (start, y), way: way(a > b), tip }, Ink::Edge, Some(node));
+        }
+    }
+}
+
+/// A message out to the right by some columns, and back in the row below.
+fn send_to_self(
+    sheet: &mut Sheet,
+    (x, y): (i32, i32),
+    out: i32,
+    (stroke, tip): (Stroke, Option<Tip>),
+    node: usize,
+) {
+    sheet.line((x, y), (x + out, y), stroke, Ink::Edge, Some(node));
+    sheet.line((x + out, y), (x + out, y + 1), stroke, Ink::Edge, Some(node));
+    sheet.line((x + 1, y + 1), (x + out, y + 1), stroke, Ink::Edge, Some(node));
+    if let Some(tip) = tip {
+        let head = Shape::Head { at: (x + 1, y + 1), way: Heading::Left, tip };
+        sheet.put(head, Ink::Edge, Some(node));
+    }
+}
+
+impl Sheet {
+    /// The line above a later part of a block, with its title.
+    fn part(&mut self, (left, right): (i32, i32), row: i32, title: &str) {
+        self.line((left + 1, row), (right - 1, row), Stroke::Dotted, Ink::Frame, None);
+        if !title.is_empty() {
+            self.text((left + 2, row), format!(" {title} "), Ink::Muted, None);
+        }
+    }
 }
 
 /// A block that is still open while the steps are laid out.
@@ -307,20 +398,121 @@ struct Block {
 
 impl Sequence {
     pub fn layout(&self, spec: &Spec, width: Option<i32>) -> Layout {
-        let mut layout = self.in_text(spec, TEXT[0]);
-        for text in &TEXT[1..] {
-            if width.is_none_or(|width| layout.width <= width) {
-                break;
+        let Some(width) = width else { return self.in_text(spec, TEXT[0]) };
+        TEXT.iter()
+            .map(|&text| self.in_text(spec, text))
+            .find(|layout| layout.width <= width)
+            .unwrap_or_else(|| self.beside(spec, width))
+    }
+
+    /// The lifelines close together, and the words of each step beside them.
+    fn beside(&self, spec: &Spec, width: i32) -> Layout {
+        let mut deepest = 0;
+        let mut depth = 0;
+        for step in &self.steps {
+            match step {
+                Step::Open { .. } => depth += 1,
+                Step::Close => depth -= 1,
+                _ => {}
             }
-            layout = self.in_text(spec, *text);
+            deepest = deepest.max(depth);
         }
-        layout
+        // A block has its border two columns outside that of a block in it.
+        let inset = 2 * deepest;
+        let at: Vec<i32> = (0..self.actors as i32).map(|actor| inset + LANE * actor).collect();
+        let words = at.last().copied().unwrap_or(0) + LANE + 1;
+        let room = (width - 2 - words - inset).clamp(8, 60);
+        let broken = |node: usize| wrap(&spec.nodes[node].signed_label(), room);
+        let widths = self.steps.iter().map(|step| match step {
+            Step::Message { node, .. } => widest(&broken(*node)),
+            Step::Note { node, .. } => widest(&wrap(&spec.nodes[*node].signed_label(), room - 4)) + 4,
+            _ => 0,
+        });
+        let end = words + widths.max().unwrap_or(0);
+
+        let mut sheet = Sheet::new(spec.nodes.len());
+        for (actor, node) in spec.nodes[..self.actors].iter().enumerate() {
+            let (x, y) = (at[actor], actor as i32);
+            let label = clip(&node.signed_label(), (width - 2 - x).max(1) as usize);
+            sheet.nodes[actor] = Rect { x, y, w: label.width() as i32, h: 1 };
+            sheet.entry((x, y), label, true, Ink::Plain, Some(actor));
+        }
+        let tops: Vec<i32> = (1..=self.actors as i32).collect();
+        let mut y = self.actors as i32;
+        let mut busy = Busy::new(self.actors, y);
+        // The first row of each open block, its title, and the parts in it.
+        type Open<'a> = (i32, &'a str, Vec<(i32, &'a str)>);
+        let mut blocks: Vec<Open> = Vec::new();
+        for step in &self.steps {
+            match step {
+                Step::Message { from, to, stroke, tip, is_both, node } => {
+                    let lines = broken(*node);
+                    let (a, b) = (at[*from], at[*to]);
+                    for (n, line) in lines.iter().enumerate() {
+                        sheet.entry((words, y + n as i32), line.clone(), false, Ink::Plain, Some(*node));
+                    }
+                    let rows = if a == b { 2 } else { 1 };
+                    if a == b {
+                        send_to_self(&mut sheet, (a, y), 2, (*stroke, *tip), *node);
+                    } else {
+                        send(&mut sheet, (a, b), y, (*stroke, *tip, *is_both), *node);
+                    }
+                    let h = rows.max(lines.len() as i32);
+                    let x = a.min(b);
+                    sheet.nodes[*node] = Rect { x, y, w: words + widest(&lines) - x, h };
+                    (busy.heard[*from], busy.heard[*to]) = (y, y + rows - 1);
+                    y += h;
+                }
+                Step::Note { side, node } => {
+                    let (Side::Left(actor) | Side::Right(actor) | Side::Over(actor, _)) = *side;
+                    let mut lines = wrap(&spec.nodes[*node].signed_label(), room - 4);
+                    if lines.is_empty() {
+                        lines.push(String::new());
+                    }
+                    let rect = Rect { x: words, y, w: widest(&lines) + 4, h: lines.len() as i32 + 2 };
+                    let ink = Ink::Edge;
+                    sheet.line((at[actor], y + 1), (words - 1, y + 1), Stroke::Dotted, ink, Some(*node));
+                    sheet.nodes[*node] = rect;
+                    sheet.put(Shape::Card { rect, lines }, Ink::Plain, Some(*node));
+                    y += rect.h;
+                }
+                Step::Open { title } => {
+                    blocks.push((y, title, Vec::new()));
+                    y += 1;
+                }
+                Step::Else { title } => {
+                    if let Some((_, _, parts)) = blocks.last_mut() {
+                        parts.push((y, title));
+                    }
+                    y += 1;
+                }
+                Step::Close => {
+                    let Some((top, title, parts)) = blocks.pop() else { continue };
+                    let level = 2 * blocks.len() as i32;
+                    let (left, right) = (level, end + inset - 1 - level);
+                    let title_room = (right - left - 4).max(1) as usize;
+                    for (row, title) in parts {
+                        sheet.part((left, right), row, &clip(title, title_room));
+                    }
+                    let rect = Rect { x: left, y: top, w: right - left + 1, h: y - top + 1 };
+                    let title = clip(title, title_room);
+                    sheet.frames.push(Frame { rect, title, title_at: (left + 2, top) });
+                    y += 1;
+                }
+                Step::Activate(actor) => busy.start(*actor),
+                Step::Deactivate(actor) => busy.stop(*actor, y - 1),
+            }
+        }
+        busy.draw(&mut sheet, &at, &tops, y);
+        // An outer block closes after the ones in it, and is drawn first.
+        sheet.frames.reverse();
+        sheet.finish()
     }
 
     /// The column of each participant's lifeline.
     fn columns(&self, spec: &Spec, cards: &[Vec<String>], text: i32) -> Vec<i32> {
         let half = |actor: usize| (widest(&cards[actor]) + 2 + 2 * padding(text) + 1) / 2 + padding(text);
-        let label = |node: usize| widest(&wrap(spec.nodes[node].label(), text));
+        let label = |node: usize| widest(&wrap(&spec.nodes[node].signed_label(), text));
         // How far apart two participants have to be, by the later one.
         let mut needs: Vec<Vec<(usize, i32)>> = vec![Vec::new(); self.actors];
         let mut need = |a: usize, b: usize, room: i32| needs[b].push((a, room));
@@ -369,7 +561,7 @@ impl Sequence {
         let mut sheet = Sheet::new(spec.nodes.len());
         let cards: Vec<Vec<String>> = spec.nodes[..self.actors]
             .iter()
-            .map(|node| wrap(node.label(), (text / 2).max(8)))
+            .map(|node| wrap(&node.signed_label(), (text / 2).max(8)))
             .collect();
         let at = self.columns(spec, &cards, text);
 
@@ -391,9 +583,7 @@ impl Sequence {
 
         let mut y = head + !self.boxes.is_empty() as i32;
         let mut blocks: Vec<Block> = Vec::new();
-        let mut active: Vec<Vec<i32>> = vec![Vec::new(); self.actors];
-        let mut bars: Vec<(usize, i32, i32)> = Vec::new();
-        let mut heard: Vec<i32> = vec![y; self.actors];
+        let mut busy = Busy::new(self.actors, y);
         let cover = |blocks: &mut Vec<Block>, from: i32, to: i32| {
             if let Some(block) = blocks.last_mut() {
                 let (low, high) = block.span.unwrap_or((from, to));
@@ -403,22 +593,13 @@ impl Sequence {
         for step in &self.steps {
             match step {
                 Step::Message { from, to, stroke, tip, is_both, node } => {
-                    let lines = wrap(spec.nodes[*node].label(), text);
+                    let lines = wrap(&spec.nodes[*node].signed_label(), text);
                     let (a, b) = (at[*from], at[*to]);
-                    let ink = Ink::Edge;
-                    let node = Some(*node);
                     let top = y;
                     let (left, right) = if a == b {
-                        // Out to the right and back, with the words beside it.
-                        sheet.line((a, y), (a + 3, y), *stroke, ink, node);
-                        sheet.line((a + 3, y), (a + 3, y + 1), *stroke, ink, node);
-                        sheet.line((a + 1, y + 1), (a + 3, y + 1), *stroke, ink, node);
-                        if let Some(tip) = tip {
-                            let head = Shape::Head { at: (a + 1, y + 1), way: Heading::Left, tip: *tip };
-                            sheet.put(head, ink, node);
-                        }
+                        send_to_self(&mut sheet, (a, y), 3, (*stroke, *tip), *node);
                         for (n, line) in lines.iter().enumerate() {
-                            sheet.text((a + 5, y + n as i32), line.clone(), Ink::Plain, node);
+                            sheet.text((a + 5, y + n as i32), line.clone(), Ink::Plain, Some(*node));
                         }
                         y += 1.max(lines.len() as i32 - 1);
                         (a, a + 5 + widest(&lines))
@@ -426,32 +607,19 @@ impl Sequence {
                         let (left, right) = (a.min(b), a.max(b));
                         for line in &lines {
                             let x = left + (right - left + 1 - line.width() as i32) / 2;
-                            sheet.text((x, y), line.clone(), Ink::Plain, node);
+                            sheet.text((x, y), line.clone(), Ink::Plain, Some(*node));
                             y += 1;
                         }
-                        let toward = if a < b { 1 } else { -1 };
-                        let end = if tip.is_some() { b - toward } else { b };
-                        let start = if *is_both { a + toward } else { a };
-                        sheet.line((start, y), (end, y), *stroke, ink, node);
-                        let way = |is_right| if is_right { Heading::Right } else { Heading::Left };
-                        if let Some(tip) = tip {
-                            sheet.put(Shape::Head { at: (end, y), way: way(a < b), tip: *tip }, ink, node);
-                            if *is_both {
-                                let back = Shape::Head { at: (start, y), way: way(a > b), tip: *tip };
-                                sheet.put(back, ink, node);
-                            }
-                        }
+                        send(&mut sheet, (a, b), y, (*stroke, *tip, *is_both), *node);
                         (left, right)
                     };
-                    if let Some(node) = node {
-                        sheet.nodes[node] = Rect { x: left, y: top, w: right - left + 1, h: y - top + 1 };
-                    }
-                    (heard[*from], heard[*to]) = (y, y);
+                    sheet.nodes[*node] = Rect { x: left, y: top, w: right - left + 1, h: y - top + 1 };
+                    (busy.heard[*from], busy.heard[*to]) = (y, y);
                     cover(&mut blocks, left, right);
                     y += 1;
                 }
                 Step::Note { side, node } => {
-                    let mut lines = wrap(spec.nodes[*node].label(), text);
+                    let mut lines = wrap(&spec.nodes[*node].signed_label(), text);
                     if lines.is_empty() {
                         lines.push(String::new());
                     }
@@ -492,36 +660,18 @@ impl Sequence {
                     for (row, title) in block.parts {
                         let title = clip(&title, text.max(12) as usize);
                         right = right.max(left + title.width() as i32 + 6);
-                        sheet.line((left + 1, row), (right - 1, row), Stroke::Dotted, Ink::Frame, None);
-                        if !title.is_empty() {
-                            sheet.text((left + 2, row), format!(" {title} "), Ink::Muted, None);
-                        }
+                        sheet.part((left, right), row, &title);
                     }
                     let rect = Rect { x: left, y: block.top, w: right - left + 1, h: y - block.top + 1 };
                     sheet.frames.push(Frame { rect, title, title_at: (left + 2, block.top) });
                     cover(&mut blocks, left, right);
                     y += 1;
                 }
-                Step::Activate(actor) => active[*actor].push(heard[*actor]),
-                Step::Deactivate(actor) => {
-                    if let Some(start) = active[*actor].pop() {
-                        bars.push((*actor, start, y - 1));
-                    }
-                }
+                Step::Activate(actor) => busy.start(*actor),
+                Step::Deactivate(actor) => busy.stop(*actor, y - 1),
             }
         }
-        for (actor, starts) in active.into_iter().enumerate() {
-            bars.extend(starts.into_iter().map(|start| (actor, start, y)));
-        }
-        // Lifelines go under all else, and the busy stretches over them.
-        let mut lines = Sheet::default();
-        for (actor, &x) in at.iter().enumerate() {
-            lines.line((x, head), (x, y), Stroke::Solid, Ink::Frame, Some(actor));
-        }
-        for (actor, start, end) in bars {
-            lines.line((at[actor], start), (at[actor], end), Stroke::Thick, Ink::Edge, Some(actor));
-        }
-        sheet.marks.splice(0..0, lines.marks);
+        busy.draw(&mut sheet, &at, &vec![head; self.actors], y);
         // An outer block closes after the ones in it, and is drawn first.
         sheet.frames.reverse();
         sheet.finish()
@@ -531,6 +681,7 @@ impl Sequence {
 #[cfg(test)]
 mod tests {
     use crate::charts::tests::{drawn, read};
+    use crate::charts::Chart;
     use crate::spec::{Spec, Stroke};
 
     #[test]
@@ -580,15 +731,29 @@ mod tests {
     }
 
     #[test]
+    fn in_a_narrow_terminal_the_words_stand_beside_the_lines() {
+        let text = include_str!("../../examples/login.mmd");
+        for width in [32, 36, 44] {
+            let lines = drawn(text, width);
+            let all = lines.join("\n");
+            let has = |words: &str| all.contains(words);
+            assert!(has("├─▶") && has("dashboard") && has("cookie") && has("alt"), "{width}:\n{all}");
+        }
+    }
+
+    #[test]
     fn a_block_goes_round_its_steps() {
-        let layout = crate::layout::compute(&read("sequenceDiagram\na->>b: 1\nalt x\nb->>c: 2\nelse y\nc->>b: 3\nend\na->>b: 4"));
-        let frame = layout.frames[0].rect;
-        let is_inside = |node: usize| {
-            let rect = layout.nodes[node];
-            rect.y > frame.y && rect.y + rect.h < frame.y + frame.h && rect.x > frame.x && rect.x + rect.w < frame.x + frame.w
-        };
-        let inside: Vec<bool> = (3..7).map(is_inside).collect();
-        assert_eq!(inside, [false, true, true, false]);
+        let spec = read("sequenceDiagram\na->>b: 1\nalt x\nb->>c: 2\nelse y\nc->>c: 3\nend\na->>b: 4");
+        let Some(Chart::Sequence(chart)) = &spec.chart else { panic!() };
+        for layout in [chart.layout(&spec, None), chart.beside(&spec, 40)] {
+            let frame = layout.frames[0].rect;
+            let is_inside = |node: usize| {
+                let rect = layout.nodes[node];
+                rect.y > frame.y && rect.y + rect.h < frame.y + frame.h && rect.x > frame.x && rect.x + rect.w < frame.x + frame.w
+            };
+            let inside: Vec<bool> = (3..7).map(is_inside).collect();
+            assert_eq!(inside, [false, true, true, false]);
+        }
     }
 
     #[test]

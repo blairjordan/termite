@@ -1,0 +1,17 @@
+gantt
+  title Billing move
+  dateFormat YYYY-MM-DD
+  excludes weekends
+  section Prepare
+    Map the old tables   :done, map, 2026-03-02, 4d
+    Write the importer   :active, import, after map, 8d
+  section Move
+    Dry run              :crit, dry, after import, 3d
+    Move live accounts   :crit, live, after dry, 5d
+    Old system off       :milestone, off, after live, 0d
+  section Tell people
+    Email customers      :email, 2026-03-16, 3d
+    Update the help pages :docs, after email, 6d
+
+  %% detail dry: Runs on a copy of last night's backup.
+  %% detail off: Only after a week with no errors.

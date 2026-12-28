@@ -5,7 +5,7 @@ use crate::layout::{
     clip, kind_of, label_lines, label_top, loop_of, path_cells, rows_of, Heading, Layout, Rect, DOWN,
     LEFT, MAX_LABEL, RIGHT, UP,
 };
-use crate::spec::{Head, Spec, Stroke};
+use crate::spec::{Head, Spec, Stroke, OPENS};
 use crate::theme::{hex, kind_color, series, Rgb, ACCENT, EDGE, FRAME, MUTED};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect as Area;
@@ -169,7 +169,7 @@ impl Canvas {
                         self.put(x, y.floor() as i32, '●', color, false);
                     }
                 }
-                Shape::Text { at, text, is_bold } => {
+                Shape::Text { at, text, is_bold, .. } => {
                     self.write(at.0, at.1, text, color, *is_bold || is_selected);
                 }
                 Shape::Head { at, way, tip } => {
@@ -221,6 +221,7 @@ impl Canvas {
                         DotShape::Round => '●',
                         DotShape::Ring => '◉',
                         DotShape::Square => '■',
+                        DotShape::Diamond => '◆',
                         DotShape::Cross => '✖',
                     };
                     self.put(at.0, at.1, dot, color, is_selected);
@@ -435,6 +436,10 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
 
         if let Some(own) = loop_of(spec, i) {
             canvas.write(left + 2, bottom, &format!(" {own} "), Some(MUTED), false);
+        }
+
+        if node.inside.is_some() {
+            canvas.write(right - 1 - OPENS.len() as i32, bottom, OPENS, Some(ACCENT), true);
         }
 
         let border = Some(if is_selected { ACCENT } else { tint });
