@@ -179,8 +179,9 @@ impl App {
             tag.push(Span::styled(kind.clone(), Style::new().fg(tint)));
         }
         lines.push(Line::from(tag));
-        if let Some(group) = &node.group {
-            lines.push(Line::styled(format!("in {group}"), quiet));
+        let group = node.group.as_deref().and_then(|id| self.spec.group(id));
+        if let Some(group) = group {
+            lines.push(Line::styled(format!("in {}", group.label()), quiet));
         }
         if let Some(detail) = &node.detail {
             lines.push(Line::default());
@@ -191,11 +192,12 @@ impl App {
             lines.extend(node.rows.iter().map(|row| Line::styled(format!("  {row}"), quiet)));
         }
 
-        let name = |id: &str| -> String {
-            self.spec
-                .index_of(id)
-                .map_or(id.to_string(), |i| self.spec.nodes[i].label().to_string())
-        };
+        if let Some((group, detail)) = group.and_then(|group| Some((group, group.detail.as_ref()?))) {
+            lines.push(Line::default());
+            lines.push(Line::styled(group.label(), Style::new().add_modifier(Modifier::BOLD)));
+            lines.extend(detail.lines().map(Line::raw));
+        }
+
         let mut links = Vec::new();
         for edge in &self.spec.edges {
             let (arrow, other) = if edge.from == node.id {
@@ -207,7 +209,7 @@ impl App {
             };
             let mut spans = vec![
                 Span::styled(format!("{arrow} "), Style::new().fg(rgb(ACCENT))),
-                Span::raw(name(other)),
+                Span::raw(self.spec.name_of(other)),
             ];
             for words in edge.label.iter().cloned().chain(edge.counts()) {
                 spans.push(Span::styled(format!("  {words}"), quiet));

@@ -2,6 +2,7 @@
 
 mod app;
 mod fit;
+mod groups;
 mod layout;
 mod mermaid;
 mod pixels;

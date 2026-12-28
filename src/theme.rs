@@ -4,6 +4,8 @@ pub type Rgb = (u8, u8, u8);
 
 pub const ACCENT: Rgb = (255, 196, 84);
 pub const EDGE: Rgb = (112, 122, 142);
+/// The border round a group.
+pub const FRAME: Rgb = (92, 100, 120);
 pub const MUTED: Rgb = (150, 158, 175);
 
 const PALETTE: [Rgb; 6] = [

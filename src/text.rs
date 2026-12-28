@@ -1,13 +1,13 @@
 //! The diagram drawn in box-drawing characters, for any terminal.
 
 use crate::layout::{
-    clip, kind_of, label_lines, label_top, loop_of, rows_of, Heading, Layout, Route, DOWN, LEFT,
-    RIGHT, UP, MAX_LABEL,
+    clip, kind_of, label_lines, label_top, loop_of, rows_of, Heading, Layout, Rect, Route, DOWN,
+    LEFT, MAX_LABEL, RIGHT, UP,
 };
 use crate::spec::{Spec, Stroke};
-use crate::theme::{hex, kind_color, Rgb, ACCENT, EDGE, MUTED};
+use crate::theme::{hex, kind_color, Rgb, ACCENT, EDGE, FRAME, MUTED};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::Rect as Area;
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthChar;
 
@@ -135,7 +135,7 @@ impl Canvas {
     }
 
     /// Copies the part of the canvas at `(left, top)` into `area`.
-    pub fn blit(&self, buffer: &mut Buffer, area: Rect, left: i32, top: i32) {
+    pub fn blit(&self, buffer: &mut Buffer, area: Area, left: i32, top: i32) {
         for row in 0..area.height as i32 {
             for column in 0..area.width as i32 {
                 let (x, y) = (left + column, top + row);
@@ -214,6 +214,24 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
         |edge: usize| selected.is_some_and(|selected| is_incident(spec, edge, selected));
     let mut canvas = Canvas::new(layout.width, layout.height);
 
+    // Borders of groups go first: a line that crosses one is drawn whole.
+    for frame in &layout.frames {
+        let Rect { x, y, w, h } = frame.rect;
+        let (right, bottom) = (x + w - 1, y + h - 1);
+        for column in x..=right {
+            canvas.put(column, y, '─', Some(FRAME), false);
+            canvas.put(column, bottom, '─', Some(FRAME), false);
+        }
+        for row in y..=bottom {
+            canvas.put(x, row, '│', Some(FRAME), false);
+            canvas.put(right, row, '│', Some(FRAME), false);
+        }
+        let corners = [((x, y), '┌'), ((right, y), '┐'), ((x, bottom), '└'), ((right, bottom), '┘')];
+        for ((column, row), corner) in corners {
+            canvas.put(column, row, corner, Some(FRAME), false);
+        }
+    }
+
     // Edges of the selected node go last, so their colour wins shared cells.
     for is_lit in [false, true] {
         for route in &layout.routes {
@@ -224,6 +242,10 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
         }
     }
     canvas.settle_lines();
+    for frame in layout.frames.iter().filter(|frame| !frame.title.is_empty()) {
+        let (x, y) = frame.title_at;
+        canvas.write(x - 1, y, &format!(" {} ", frame.title), Some(MUTED), true);
+    }
 
     for is_lit in [false, true] {
         for route in &layout.routes {

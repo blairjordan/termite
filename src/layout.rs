@@ -9,8 +9,10 @@
 //! Two edges share a line only where the picture still says which node leads
 //! to which: edges out of one node share the way out, and edges into one node
 //! share the way in when each comes from a line of its own. `tracks` keeps all
-//! others apart, so that they meet only by crossing.
+//! others apart, so that they meet only by crossing. `groups` keeps the
+//! members of a group in a box of their own.
 
+use crate::groups::{Item, Rules, Tree};
 use crate::spec::{Arrow, Direction, Edge, Node, Spec, Stroke};
 use crate::tracks::{self, Net};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -110,6 +112,40 @@ pub struct Layout {
     /// One per `Spec::nodes`, in the same order.
     pub nodes: Vec<Rect>,
     pub routes: Vec<Route>,
+    /// The boxes round groups, each before the ones inside it.
+    pub frames: Vec<Frame>,
+}
+
+/// The border round a group.
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub rect: Rect,
+    pub title: String,
+    /// The first cell of the title, on the top border.
+    pub title_at: (i32, i32),
+}
+
+impl Frame {
+    fn has_inside(&self, (x, y): (i32, i32)) -> bool {
+        let rect = &self.rect;
+        x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h
+    }
+
+    fn border(&self) -> impl Iterator<Item = (i32, i32)> {
+        let Rect { x, y, w, h } = self.rect;
+        let level = (x..x + w).flat_map(move |x| [(x, y), (x, y + h - 1)]);
+        level.chain((y..y + h).flat_map(move |y| [(x, y), (x + w - 1, y)]))
+    }
+}
+
+/// How much room a layout may take.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Room {
+    /// Boxes stand as close together as their lines allow.
+    pub is_tight: bool,
+    /// Top to bottom, a rank wider than this is broken over several, and
+    /// groups stand under each other instead of side by side.
+    pub width: Option<i32>,
 }
 
 /// `text` cut to `max` columns, an ellipsis marking the cut.
@@ -199,6 +235,9 @@ struct Link {
     to: usize,
     /// Whether the edge itself runs the other way.
     is_reversed: bool,
+    /// The groups the line stops at, where it does not go on to a node.
+    from_group: Option<usize>,
+    to_group: Option<usize>,
 }
 
 impl Link {
@@ -244,11 +283,11 @@ impl Sides {
     fn new(spec: &Spec, links: &[Link]) -> Self {
         let count = spec.nodes.len();
         // Links that look alike where they leave a node share the way out.
-        type Leaving<'a> = (bool, bool, &'a Option<String>, Stroke);
+        type Leaving<'a> = (bool, bool, &'a Option<String>, Stroke, Option<usize>);
         let mut leaving: Vec<Vec<(Leaving, Vec<usize>)>> = vec![Vec::new(); count];
         for (at, link) in links.iter().enumerate() {
             let edge = &spec.edges[link.edge];
-            let key = (link.is_reversed, link.heads(edge).0, link.counts(edge).0, edge.stroke);
+            let key = (link.is_reversed, link.heads(edge).0, link.counts(edge).0, edge.stroke, link.from_group);
             match leaving[link.from].iter_mut().find(|(other, _)| *other == key) {
                 Some((_, members)) => members.push(at),
                 None => leaving[link.from].push((key, vec![at])),
@@ -262,14 +301,14 @@ impl Sides {
             }
         }
 
-        type Arriving = (bool, bool, Stroke);
+        type Arriving = (bool, bool, Stroke, Option<usize>);
         let mut arriving: Vec<Vec<(Option<Arriving>, Vec<usize>)>> = vec![Vec::new(); count];
         for (at, link) in links.iter().enumerate() {
             let edge = &spec.edges[link.edge];
             let is_plain = edge.label.is_none() && link.counts(edge).1.is_none();
             // Without a key the link has the place to itself.
             let key = (is_plain && is_alone[at])
-                .then_some((link.is_reversed, link.heads(edge).1, edge.stroke));
+                .then_some((link.is_reversed, link.heads(edge).1, edge.stroke, link.to_group));
             let shared = arriving[link.to]
                 .iter_mut()
                 .find(|(other, _)| key.is_some() && *other == key);
@@ -434,8 +473,143 @@ fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
     (count > 0).then(|| sum / count as f64)
 }
 
+/// The node inside a group that a line to it, or from it, is laid out to: one
+/// no other member comes before, or after.
+fn stand_in(spec: &Spec, members: &[usize], is_start: bool) -> usize {
+    let ids: HashSet<&str> = members.iter().map(|&node| spec.nodes[node].id.as_str()).collect();
+    let is_end = |node: usize| {
+        !spec.edges.iter().any(|edge| {
+            let (own, other) = if is_start { (&edge.from, &edge.to) } else { (&edge.to, &edge.from) };
+            *own == spec.nodes[node].id && own != other && ids.contains(other.as_str())
+        })
+    };
+    members.iter().copied().find(|&node| is_end(node)).unwrap_or(members[0])
+}
+
+/// The rank of every node: below all it is linked from, and next to what it
+/// feeds.
+fn rank_nodes(links: &[Link], tree: &Tree, sizes: &[i32], gap: i32, width: Option<i32>) -> Vec<usize> {
+    let count = sizes.len();
+    let mut below = vec![Vec::new(); count];
+    for link in links {
+        below[link.from].push(link.to);
+    }
+    // Puts all of one group above all of another, unless a line runs back.
+    let put_above = |below: &mut Vec<Vec<usize>>, first: &[usize], second: &[usize]| {
+        let mut seen = vec![false; count];
+        let mut waiting = second.to_vec();
+        while let Some(at) = waiting.pop() {
+            if !std::mem::replace(&mut seen[at], true) {
+                waiting.extend(&below[at]);
+            }
+        }
+        if !first.iter().any(|&node| seen[node]) {
+            for &node in first {
+                below[node].extend(second);
+            }
+        }
+    };
+    for link in links {
+        if link.from_group.is_some() || link.to_group.is_some() {
+            let all = |node, group: Option<usize>| group.map_or(vec![node], |g| tree.members(g));
+            put_above(&mut below, &all(link.from, link.from_group), &all(link.to, link.to_group));
+        }
+    }
+    if width.is_some() {
+        let rank = longest_paths(&below);
+        for mut siblings in tree.siblings() {
+            let middle = |group: usize| {
+                mean(tree.members(group).into_iter().map(|node| rank[node] as f64)).unwrap_or(0.0)
+            };
+            siblings.sort_by(|&a, &b| middle(a).total_cmp(&middle(b)));
+            for (i, &group) in siblings.iter().enumerate() {
+                for &other in &siblings[i + 1..] {
+                    put_above(&mut below, &tree.members(group), &tree.members(other));
+                }
+            }
+        }
+    }
+
+    let mut rank = longest_paths(&below);
+    let mut has_above = vec![false; count];
+    below.iter().flatten().for_each(|&to| has_above[to] = true);
+    for v in 0..count {
+        if !has_above[v] {
+            if let Some(nearest) = below[v].iter().map(|&to| rank[to]).min() {
+                rank[v] = nearest - 1;
+            }
+        }
+    }
+    // A member with no link stands beside the others and not far above them.
+    for group in tree.inside_out() {
+        let (lone, linked): (Vec<usize>, Vec<usize>) =
+            tree.members(group).into_iter().partition(|&v| !has_above[v] && below[v].is_empty());
+        if let Some(first) = linked.iter().map(|&v| rank[v]).min() {
+            lone.into_iter().for_each(|v| rank[v] = rank[v].max(first));
+        }
+    }
+
+    let Some(width) = width else { return rank };
+    // How far down the lines from a node go: those with most below go first.
+    let mut height = vec![0usize; count];
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by_key(|&v| rank[v]);
+    for &v in order.iter().rev() {
+        height[v] = below[v].iter().map(|&to| height[to] + 1).max().unwrap_or(0);
+    }
+    let mut r = 0;
+    while r <= rank.iter().copied().max().unwrap_or(0) {
+        let passing = links.iter().filter(|link| rank[link.from] < r && rank[link.to] > r).count();
+        let mut used = passing as i32 * (1 + gap);
+        let mut here: Vec<usize> = (0..count).filter(|&v| rank[v] == r).collect();
+        here.sort_by_key(|&v| std::cmp::Reverse(height[v]));
+        let mut pushed: Vec<usize> = Vec::new();
+        for (n, &v) in here.iter().enumerate() {
+            let borders = 2 * (2 + gap) * tree.around(v).len() as i32;
+            if n > 0 && used + sizes[v] + borders > width {
+                rank[v] = r + 1;
+                pushed.push(v);
+            } else {
+                used += sizes[v] + gap;
+            }
+        }
+        while let Some(v) = pushed.pop() {
+            for &to in &below[v] {
+                if rank[to] <= rank[v] {
+                    rank[to] = rank[v] + 1;
+                    pushed.push(to);
+                }
+            }
+        }
+        r += 1;
+    }
+    rank
+}
+
+fn longest_paths(below: &[Vec<usize>]) -> Vec<usize> {
+    let mut waiting = vec![0usize; below.len()];
+    below.iter().flatten().for_each(|&to| waiting[to] += 1);
+    let mut ready: VecDeque<usize> = (0..below.len()).filter(|&v| waiting[v] == 0).collect();
+    let mut rank = vec![0usize; below.len()];
+    while let Some(at) = ready.pop_front() {
+        for &to in &below[at] {
+            rank[to] = rank[to].max(rank[at] + 1);
+            waiting[to] -= 1;
+            if waiting[to] == 0 {
+                ready.push_back(to);
+            }
+        }
+    }
+    rank
+}
+
 pub fn compute(spec: &Spec) -> Layout {
+    compute_in(spec, Room::default())
+}
+
+pub fn compute_in(spec: &Spec, room: Room) -> Layout {
     let is_down = spec.direction == Direction::TopBottom;
+    let mut tree = Tree::new(spec);
     let count = spec.nodes.len();
     let index: HashMap<&str, usize> = spec
         .nodes
@@ -444,20 +618,28 @@ pub fn compute(spec: &Spec) -> Layout {
         .map(|(i, node)| (node.id.as_str(), i))
         .collect();
 
+    let group_at = |id: &str| spec.groups.iter().position(|group| group.id == id);
+    let end = |id: &str, is_start: bool| match index.get(id) {
+        Some(&node) => (node, None),
+        None => {
+            let group = group_at(id);
+            let members = group.map_or(Vec::new(), |group| tree.members(group));
+            (stand_in(spec, &members, is_start), group)
+        }
+    };
+
     // An edge from a node to itself has no route; the detail panel lists it.
-    let ends: Vec<Option<(usize, usize)>> = spec
+    type End = (usize, Option<usize>);
+    let ends: Vec<Option<(End, End)>> = spec
         .edges
         .iter()
-        .map(|edge| {
-            let (from, to) = (index[edge.from.as_str()], index[edge.to.as_str()]);
-            (from != to).then_some((from, to))
-        })
+        .map(|edge| (edge.from != edge.to).then(|| (end(&edge.from, true), end(&edge.to, false))))
         .collect();
 
     // Reverse the edges that close a cycle, so the rest is a DAG.
     let mut out = vec![Vec::new(); count];
     for (edge, pair) in ends.iter().enumerate() {
-        if let Some((from, to)) = *pair {
+        if let Some(((from, _), (to, _))) = *pair {
             out[from].push((to, edge));
         }
     }
@@ -476,72 +658,66 @@ pub fn compute(spec: &Spec) -> Layout {
         .filter_map(|(edge, pair)| {
             let (from, to) = (*pair)?;
             let is_reversed = is_reversed[edge];
-            let (from, to) = if is_reversed { (to, from) } else { (from, to) };
-            Some(Link { edge, from, to, is_reversed })
+            let ((from, from_group), (to, to_group)) =
+                if is_reversed { (to, from) } else { (from, to) };
+            Some(Link { edge, from, to, is_reversed, from_group, to_group })
         })
         .collect();
 
-    // Rank by longest path, then pull each source down next to what it feeds.
-    let mut below = vec![Vec::new(); count];
-    let mut above = vec![Vec::new(); count];
-    for link in &links {
-        below[link.from].push(link.to);
-        above[link.to].push(link.from);
-    }
-    let mut waiting: Vec<usize> = above.iter().map(Vec::len).collect();
-    let mut ready: VecDeque<usize> = (0..count).filter(|&v| waiting[v] == 0).collect();
-    let mut rank = vec![0usize; count];
-    while let Some(at) = ready.pop_front() {
-        for &to in &below[at] {
-            rank[to] = rank[to].max(rank[at] + 1);
-            waiting[to] -= 1;
-            if waiting[to] == 0 {
-                ready.push_back(to);
-            }
-        }
-    }
-    for v in 0..count {
-        if above[v].is_empty() {
-            if let Some(nearest) = below[v].iter().map(|&to| rank[to]).min() {
-                rank[v] = nearest - 1;
-            }
-        }
-    }
-
+    let gap = match (is_down, room.is_tight) {
+        (true, false) => 3,
+        _ => 1,
+    };
     let sides = Sides::new(spec, &links);
-    let mut vertices: Vec<Vertex> = (0..count)
+    let sizes: Vec<(i32, i32)> = (0..count)
         .map(|i| {
             let (w, h) = node_size(spec, i);
-            Vertex {
-                rank: rank[i],
-                is_node: true,
-                across: if is_down { w } else { h }.max(sides.room(i, is_down)),
-                along: if is_down { h } else { w },
-                center: 0.0,
-                across_at: 0,
-                along_at: 0,
-            }
+            let (across, along) = if is_down { (w, h) } else { (h, w) };
+            (across.max(sides.room(i, is_down)), along)
         })
         .collect();
+    let across: Vec<i32> = sizes.iter().map(|size| size.0).collect();
+    let rank = rank_nodes(&links, &tree, &across, gap, room.width.filter(|_| is_down));
+    tree.set_ranks(&rank);
+    let mut vertices: Vec<Vertex> = (0..count)
+        .map(|i| {
+            let (across, along) = sizes[i];
+            Vertex { rank: rank[i], is_node: true, across, along, center: 0.0, across_at: 0, along_at: 0 }
+        })
+        .collect();
+    let dummy = |rank: usize| Vertex {
+        rank,
+        is_node: false,
+        across: 1,
+        along: 1,
+        center: 0.0,
+        across_at: 0,
+        along_at: 0,
+    };
 
     // A dummy vertex for each rank a link crosses.
     let mut chains: Vec<Vec<usize>> = Vec::new();
     for &Link { from, to, .. } in &links {
         let mut chain = vec![from];
         for between in rank[from] + 1..rank[to] {
-            vertices.push(Vertex {
-                rank: between,
-                is_node: false,
-                across: 1,
-                along: 1,
-                center: 0.0,
-                across_at: 0,
-                along_at: 0,
-            });
+            vertices.push(dummy(between));
+            tree.add(tree.between(from, to, between));
             chain.push(vertices.len() - 1);
         }
         chain.push(to);
         chains.push(chain);
+    }
+
+    // And one in each rank a group spans with nothing in it.
+    for group in tree.inside_out() {
+        let (first, last) = tree.span[group];
+        let members = tree.members(group);
+        for r in first..=last {
+            if !members.iter().any(|&v| vertices[v].rank == r) {
+                vertices.push(dummy(r));
+                tree.add(Some(group));
+            }
+        }
     }
 
     let rank_count = vertices.iter().map(|v| v.rank).max().unwrap_or(0) + 1;
@@ -558,10 +734,8 @@ pub fn compute(spec: &Spec) -> Layout {
         }
     }
 
-    order_ranks(&mut ranks, &up, &down);
+    order_ranks(&mut ranks, &up, &down, &tree);
 
-    // Positions across the flow.
-    let gap = if is_down { 3.0 } else { 1.0 };
     // Top to bottom, a label is written to the right of the way in.
     let mut label_gap = vec![0i32; vertices.len()];
     if is_down {
@@ -570,67 +744,9 @@ pub fn compute(spec: &Spec) -> Layout {
             label_gap[link.to] = label_gap[link.to].max(room.min(MAX_LABEL_GAP));
         }
     }
-    let separation = |rank: &[usize], vertices: &[Vertex]| -> Vec<f64> {
-        (0..rank.len())
-            .map(|i| match i {
-                0 => 0.0,
-                _ => {
-                    let boxes = (vertices[rank[i - 1]].across + vertices[rank[i]].across) as f64;
-                    (boxes / 2.0 + gap).max(label_gap[rank[i - 1]] as f64)
-                }
-            })
-            .collect()
-    };
-    let weight = |rank: &[usize], vertices: &[Vertex]| -> Vec<f64> {
-        rank.iter()
-            .map(|&v| if vertices[v].is_node { 1.0 } else { 4.0 })
-            .collect()
-    };
-    let place = |r: usize, vertices: &mut Vec<Vertex>, toward: &dyn Fn(usize) -> Vec<usize>| {
-        let rank = &ranks[r];
-        let wanted: Vec<f64> = rank
-            .iter()
-            .map(|&v| {
-                mean(toward(v).iter().map(|&n| vertices[n].center)).unwrap_or(vertices[v].center)
-            })
-            .collect();
-        let settled = settle(&wanted, &weight(rank, vertices), &separation(rank, vertices));
-        for (&v, center) in rank.iter().zip(settled) {
-            vertices[v].center = center;
-        }
-    };
-    for r in 0..rank_count {
-        place(r, &mut vertices, &|_| Vec::new());
-    }
-    for _ in 0..12 {
-        for r in 1..rank_count {
-            place(r, &mut vertices, &|v| up[v].clone());
-        }
-        for r in (0..rank_count.saturating_sub(1)).rev() {
-            place(r, &mut vertices, &|v| down[v].clone());
-        }
-    }
-    for r in 0..rank_count {
-        place(r, &mut vertices, &|v| {
-            up[v].iter().chain(&down[v]).copied().collect()
-        });
-    }
-
-    // Whole cells, the order and the gaps kept.
-    for rank in &ranks {
-        let mut next_free = i32::MIN;
-        for &v in rank {
-            let vertex = &mut vertices[v];
-            let at = (vertex.center - vertex.across as f64 / 2.0).round() as i32;
-            vertex.across_at = at.max(next_free);
-            next_free = vertex.across_at + vertex.across + gap as i32;
-        }
-    }
+    let borders =
+        place_across(spec, &links, &tree, &ranks, &up, &down, &label_gap, &mut vertices, (is_down, gap));
     let margin_across = 2;
-    let leftmost = vertices.iter().map(|v| v.across_at).min().unwrap_or(0);
-    for vertex in &mut vertices {
-        vertex.across_at += margin_across - leftmost;
-    }
 
     // Where each link leaves its node and arrives at the other, across the flow.
     let mut leaves = vec![0i32; links.len()];
@@ -691,7 +807,8 @@ pub fn compute(spec: &Spec) -> Layout {
     }
     let gaps: Vec<tracks::Gap> = crossing
         .iter()
-        .map(|crossing| {
+        .enumerate()
+        .map(|(r, crossing)| {
             // Two links on one column at the same end are one line there.
             let mut nets: BTreeMap<i32, Net> = BTreeMap::new();
             for &(_, start, end) in crossing {
@@ -709,13 +826,22 @@ pub fn compute(spec: &Spec) -> Layout {
                     None => joined.push(net),
                 }
             }
-            tracks::assign(joined)
+            let is_beside = |group: &usize| tree.span[*group].0 <= r + 1 && tree.span[*group].1 >= r;
+            let columns: Vec<i32> = (0..tree.len())
+                .filter(is_beside)
+                .flat_map(|group| [borders[group].0, borders[group].1])
+                // A line that stops at a side has the cell beside it.
+                .flat_map(|border| [border - 1, border, border + 1])
+                .collect();
+            tracks::assign(joined, &columns)
         })
         .collect();
 
     // Left to right, the counts and the label are written on the line itself.
     let mut start_room = vec![0i32; rank_count];
     let mut end_room = vec![0i32; rank_count];
+    // Rows between the lines and the borders that begin after them.
+    let mut slack = vec![0i32; rank_count];
     if !is_down {
         for link in &links {
             let edge = &spec.edges[link.edge];
@@ -724,15 +850,51 @@ pub fn compute(spec: &Spec) -> Layout {
             start_room[rank[link.from]] = start_room[rank[link.from]].max(count_width(start));
             let label = link.label_width(spec).map_or(0, |width| width + 2);
             end_room[last] = end_room[last].max(label + count_width(end));
+            if let Some(group) = link.to_group {
+                let before = tree.span[group].0.saturating_sub(1);
+                slack[before] = slack[before].max(label);
+            }
+        }
+        // A group is as long as its title.
+        for group in tree.inside_out() {
+            let (first, last) = tree.span[group];
+            let own: i32 = (first..=last)
+                .map(|r| ranks[r].iter().map(|&v| vertices[v].along).max().unwrap_or(1))
+                .sum();
+            let short = title_width(spec, group) + 4 - own - 3 * (last - first) as i32 - 4;
+            start_room[last] = start_room[last].max(short);
+        }
+    }
+    // Between one border and the next a line has a cell to stop in.
+    let depth = |group: usize, is_first: bool| 2 * tree.level(group, is_first) - 1;
+    // Rows for the borders that end after a rank, and that begin before one.
+    let mut closing = vec![0i32; rank_count];
+    let mut opening = vec![0i32; rank_count + 1];
+    for group in 0..tree.len() {
+        let (first, last) = tree.span[group];
+        closing[last] = closing[last].max(depth(group, false));
+        opening[first] = opening[first].max(depth(group, true));
+    }
+    // And one for the end of a line that stops at a border there.
+    let mut after_borders = vec![0i32; rank_count];
+    let mut before_borders = vec![0i32; rank_count + 1];
+    for link in &links {
+        if let Some(group) = link.from_group {
+            after_borders[tree.span[group].1] = 1;
+        }
+        if let Some(group) = link.to_group {
+            before_borders[tree.span[group].0] = 1;
         }
     }
 
     // Lines are laid with as few rows as they need, and a gap grows by a row
     // while a label in it has no place.
     let mut routes = Vec::new();
+    let mut frames = Vec::new();
     for attempt in 0..=LABEL_ATTEMPTS {
         let mut gap_start = vec![0i32; rank_count];
-        let mut at = 1;
+        let mut rank_ends = vec![(0i32, 0i32); rank_count];
+        let mut at = 1 + if opening[0] > 0 { opening[0] + 1 } else { 0 };
         for (r, rank) in ranks.iter().enumerate() {
             let thickness = rank.iter().map(|&v| vertices[v].along).max().unwrap_or(1);
             for &v in rank {
@@ -744,10 +906,30 @@ pub fn compute(spec: &Spec) -> Layout {
                     vertex.along = thickness;
                 }
             }
+            rank_ends[r] = (at, at + thickness);
             at += thickness;
-            gap_start[r] = at + 1 + start_room[r];
-            at += gaps[r].tracks.max(1) + 2 + start_room[r] + end_room[r];
+            gap_start[r] = at + 1 + start_room[r] + closing[r] + after_borders[r];
+            let lines = gaps[r].tracks.max(1) + slack[r] + before_borders[r + 1];
+            at = gap_start[r] + lines + opening[r + 1] + end_room[r] + 1;
         }
+        frames = (0..tree.len())
+            .map(|group| {
+                let (first, last) = tree.span[group];
+                let start = rank_ends[first].0
+                    - if first == 0 { 0 } else { end_room[first - 1] }
+                    - 1
+                    - depth(group, true);
+                let end = rank_ends[last].1 + start_room[last] + depth(group, false);
+                let (low, high) = borders[group];
+                let (across, along) = (high - low + 1, end - start + 1);
+                let rect = if is_down {
+                    Rect { x: low, y: start, w: across, h: along }
+                } else {
+                    Rect { x: start, y: low, w: along, h: across }
+                };
+                Frame { rect, title: title_of(spec, group), title_at: (rect.x + 2, rect.y) }
+            })
+            .collect();
 
         routes = links
             .iter()
@@ -755,24 +937,45 @@ pub fn compute(spec: &Spec) -> Layout {
             .enumerate()
             .map(|(at, (link, chain))| {
                 let columns = (leaves[at], arrives[at]);
-                route(spec, link, chain, columns, &vertices, &gaps, &gap_start, is_down)
+                let mut path =
+                    route(spec, link, chain, columns, &vertices, &gaps, &gap_start, is_down);
+                stop_at_groups(&mut path, link, &frames);
+                path
             })
             .collect();
         let boxes: Vec<Rect> = vertices[..count].iter().map(|v| v.rect(is_down)).collect();
-        let homeless = place_labels(spec, &boxes, &mut routes, attempt == LABEL_ATTEMPTS);
+        let homeless = place_labels(spec, &boxes, &frames, &mut routes, attempt == LABEL_ATTEMPTS);
         if homeless.is_empty() {
             break;
         }
-        let crowded: HashSet<usize> =
-            homeless.into_iter().map(|at| rank[links[at].to] - 1).collect();
+        let crowded: HashSet<usize> = homeless
+            .into_iter()
+            .map(|at| {
+                let link = &links[at];
+                let first = link.to_group.map_or(rank[link.to], |group| tree.span[group].0);
+                first.max(rank[link.from] + 1) - 1
+            })
+            .collect();
         for gap in crowded {
-            end_room[gap] += 1;
+            slack[gap] += 1;
+            if opening[gap + 1] > 0 {
+                end_room[gap] += 1;
+            }
         }
     }
 
     let nodes: Vec<Rect> = vertices[..count].iter().map(|v| v.rect(is_down)).collect();
-    let across_end = vertices.iter().map(|v| v.across_at + v.across).max().unwrap_or(0);
-    let along_end = vertices.iter().map(Vertex::end).max().unwrap_or(0);
+    place_titles(&mut frames, &routes);
+    let closed = |&(_, high): &(i32, i32)| high + 1;
+    let across_end = vertices.iter().map(|v| v.across_at + v.across).chain(borders.iter().map(closed));
+    let across_end = across_end.max().unwrap_or(0);
+    let frame_end = frames.iter().map(|frame| {
+        if is_down { frame.rect.y + frame.rect.h } else { frame.rect.x + frame.rect.w }
+    });
+    let along_end = vertices.iter().map(Vertex::end).chain(frame_end).max().unwrap_or(0);
+    let mut outside_in = tree.inside_out();
+    outside_in.reverse();
+    let frames = outside_in.into_iter().map(|group| frames[group].clone()).collect();
     let (mut width, height) = if is_down {
         (across_end + margin_across, along_end + 1)
     } else {
@@ -790,7 +993,265 @@ pub fn compute(spec: &Spec) -> Layout {
         }
     }
 
-    Layout { direction: spec.direction, width, height, nodes, routes }
+    Layout { direction: spec.direction, width, height, nodes, routes, frames }
+}
+
+fn title_of(spec: &Spec, group: usize) -> String {
+    clip(spec.groups[group].label(), MAX_LABEL)
+}
+
+fn title_width(spec: &Spec, group: usize) -> i32 {
+    title_of(spec, group).width() as i32
+}
+
+/// Gives every vertex its place across the flow, and returns the places of
+/// each group's two borders.
+#[allow(clippy::too_many_arguments)]
+fn place_across(
+    spec: &Spec,
+    links: &[Link],
+    tree: &Tree,
+    ranks: &[Vec<usize>],
+    up: &[Vec<usize>],
+    down: &[Vec<usize>],
+    label_gap: &[i32],
+    vertices: &mut [Vertex],
+    (is_down, gap): (bool, i32),
+) -> Vec<(i32, i32)> {
+    let count = vertices.len();
+    let (open, close) = (|group: usize| count + 2 * group, |group: usize| count + 2 * group + 1);
+    let place_of = |item: Item| match item {
+        Item::Vertex(v) => v,
+        Item::Open(group) => open(group),
+        Item::Close(group) => close(group),
+    };
+    // Cells between two neighbours, and what they take up themselves.
+    let inside = if is_down { gap.min(2) } else { 0 };
+    let space = |a: Item, b: Item| match (a, b) {
+        (Item::Vertex(_), Item::Vertex(_)) => gap,
+        (Item::Open(_), Item::Vertex(_)) | (Item::Vertex(_), Item::Close(_)) => inside,
+        _ => inside.max(1),
+    };
+    let size = |vertices: &[Vertex], item: Item| match item {
+        Item::Vertex(v) => vertices[v].across,
+        _ => 1,
+    };
+    let items: Vec<Vec<Item>> = ranks.iter().map(|rank| tree.items(rank)).collect();
+
+    // How far apart the centres of each rank's vertices are at least.
+    let apart: Vec<Vec<f64>> = items
+        .iter()
+        .map(|items| {
+            let mut out = Vec::new();
+            let mut last: Option<usize> = None;
+            let mut between = 0;
+            for (i, &item) in items.iter().enumerate() {
+                if i > 0 {
+                    between += space(items[i - 1], item);
+                }
+                let Item::Vertex(v) = item else {
+                    between += 1;
+                    continue;
+                };
+                out.push(last.map_or(0.0, |before| {
+                    let boxes = (vertices[before].across + vertices[v].across) as f64 / 2.0;
+                    (boxes + between as f64).max(label_gap[before] as f64)
+                }));
+                (last, between) = (Some(v), 0);
+            }
+            out
+        })
+        .collect();
+    let place = |r: usize, vertices: &mut [Vertex], toward: &dyn Fn(usize) -> Vec<usize>| {
+        let rank = &ranks[r];
+        let wanted: Vec<f64> = rank
+            .iter()
+            .map(|&v| {
+                mean(toward(v).iter().map(|&n| vertices[n].center)).unwrap_or(vertices[v].center)
+            })
+            .collect();
+        let weight: Vec<f64> =
+            rank.iter().map(|&v| if vertices[v].is_node { 1.0 } else { 4.0 }).collect();
+        for (&v, center) in rank.iter().zip(settle(&wanted, &weight, &apart[r])) {
+            vertices[v].center = center;
+        }
+    };
+    for r in 0..ranks.len() {
+        place(r, vertices, &|_| Vec::new());
+    }
+    for _ in 0..12 {
+        for r in 1..ranks.len() {
+            place(r, vertices, &|v| up[v].clone());
+        }
+        for r in (0..ranks.len().saturating_sub(1)).rev() {
+            place(r, vertices, &|v| down[v].clone());
+        }
+    }
+    let both = |v: usize| -> Vec<usize> { up[v].iter().chain(&down[v]).copied().collect() };
+    for r in 0..ranks.len() {
+        place(r, vertices, &both);
+    }
+
+    // Whole cells, with the order and the gaps kept in all ranks at once.
+    let mut rules = Rules::new(count + 2 * tree.len());
+    // Top to bottom, a count beside the last line of a box may stand out of it.
+    let mut count_end = vec![0i32; count];
+    for link in links.iter().filter(|_| is_down) {
+        let (start, end) = link.counts(&spec.edges[link.edge]);
+        for (node, count) in [(link.from, start), (link.to, end)] {
+            count_end[node] = count_end[node].max(vertices[node].across - 1 + count_width(count));
+        }
+    }
+    for items in &items {
+        let mut last: Option<usize> = None;
+        for (i, &item) in items.iter().enumerate() {
+            if i > 0 {
+                let before = items[i - 1];
+                let mut by = size(vertices, before) + space(before, item);
+                if let (Item::Vertex(v), Item::Open(_) | Item::Close(_)) = (before, item) {
+                    by = by.max(count_end[v]);
+                }
+                rules.add(place_of(before), place_of(item), by);
+            }
+            if let Item::Vertex(v) = item {
+                if let Some(before) = last.filter(|&before| label_gap[before] > 0) {
+                    let middles = vertices[before].across / 2 - vertices[v].across / 2;
+                    rules.add(before, v, label_gap[before] + middles);
+                }
+                last = Some(v);
+            }
+        }
+    }
+    if is_down {
+        for group in 0..tree.len() {
+            rules.add(open(group), close(group), title_width(spec, group) + 5);
+        }
+        // The label of a line that stays in a group is written in it.
+        for link in links {
+            let Some(width) = link.label_width(spec) else { continue };
+            for group in tree.around(link.to) {
+                if tree.is_in(link.from, group) {
+                    rules.add(link.to, close(group), vertices[link.to].across / 2 + width + 4);
+                }
+            }
+        }
+    }
+    let members: Vec<Vec<usize>> = (0..tree.len()).map(|group| tree.members(group)).collect();
+    let mut wanted: Vec<i32> = vertices
+        .iter()
+        .map(|vertex| (vertex.center - vertex.across as f64 / 2.0).round() as i32)
+        .collect();
+    for members in &members {
+        let low = members.iter().map(|&v| wanted[v]).min().unwrap_or(0);
+        let high = members.iter().map(|&v| wanted[v] + vertices[v].across).max().unwrap_or(0);
+        wanted.extend([low - 1 - inside, high + inside]);
+    }
+    let mut at = rules.settle(&wanted);
+
+    // With borders in the way, each vertex then moves back toward its line.
+    let inside_out = tree.inside_out();
+    let rounds = if inside_out.is_empty() { 0 } else { 40 };
+    for _ in 0..rounds {
+        for &group in inside_out.iter().rev() {
+            at[open(group)] = rules.moved(&at, open(group), at[open(group)] - 4);
+            at[close(group)] = rules.moved(&at, close(group), at[close(group)] + 4);
+        }
+        for v in 0..count {
+            let middle = |n: usize| (at[n] + vertices[n].across / 2) as f64;
+            if let Some(target) = mean(both(v).into_iter().map(middle)) {
+                at[v] = rules.moved(&at, v, target.round() as i32 - vertices[v].across / 2);
+            }
+        }
+        for &group in &inside_out {
+            at[open(group)] = rules.moved(&at, open(group), i32::MAX / 2);
+            at[close(group)] = rules.moved(&at, close(group), i32::MIN / 2);
+        }
+    }
+
+    let margin = 2 - at.iter().min().copied().unwrap_or(0);
+    for (vertex, &at) in vertices.iter_mut().zip(&at) {
+        vertex.across_at = at + margin;
+    }
+    (0..tree.len()).map(|group| (at[open(group)] + margin, at[close(group)] + margin)).collect()
+}
+
+/// Cuts a line to or from a group where it meets the group's border.
+fn stop_at_groups(route: &mut Route, link: &Link, frames: &[Frame]) {
+    if link.from_group.is_none() && link.to_group.is_none() {
+        return;
+    }
+    let cells: Vec<(i32, i32)> = route.cells().into_iter().map(|(cell, _)| cell).collect();
+    let start = link.from_group.map_or(0, |group| {
+        cells.iter().rposition(|&cell| frames[group].has_inside(cell)).map_or(0, |last| last + 1)
+    });
+    let end = link.to_group.map_or(cells.len(), |group| {
+        let inside = cells[start..].iter().position(|&cell| frames[group].has_inside(cell));
+        inside.map_or(cells.len(), |first| start + first)
+    });
+    // The curves run from rank to rank, so whole ones are cut off first.
+    let left = cells[start.saturating_sub(1).min(cells.len() - 1)];
+    let entered = cells[end.min(cells.len() - 1)];
+    let kept = &cells[start.min(cells.len() - 1)..end.max(start + 1).min(cells.len())];
+    let heading = |from: (i32, i32), to: (i32, i32)| match (to.0 - from.0, to.1 - from.1) {
+        (1.., _) => Heading::Right,
+        (..=-1, _) => Heading::Left,
+        (_, ..=-1) => Heading::Up,
+        _ => Heading::Down,
+    };
+    let (first, last) = (kept[0], kept[kept.len() - 1]);
+    let old = (route.corners[0], route.corners[route.corners.len() - 1]);
+    for (at, way) in &mut route.arrows {
+        if *at == old.1 && link.to_group.is_some() {
+            (*at, *way) = (last, heading(last, entered));
+        } else if *at == old.0 && link.from_group.is_some() {
+            (*at, *way) = (first, heading(first, left));
+        }
+    }
+
+    let point = |(x, y): (i32, i32)| Port { x: x as f32 + 0.5, y: y as f32 + 0.5, is_node: false };
+    // Whether a curve runs past a cell, and so is the one to cut there.
+    let is_past = |(from, to): &(Port, Port), cell: Port| {
+        let holds = |a: f32, b: f32, at: f32| a.min(b) <= at && at <= a.max(b);
+        holds(from.x, to.x, cell.x) && holds(from.y, to.y, cell.y)
+    };
+    if link.from_group.is_some() {
+        let cut = point(left);
+        let far = route.curves.iter().rposition(|curve| is_past(curve, cut)).unwrap_or(0);
+        route.curves.drain(..far);
+        route.curves[0].0 = cut;
+    }
+    if link.to_group.is_some() {
+        let cut = point(entered);
+        let last = route.curves.len() - 1;
+        let near = route.curves.iter().position(|curve| is_past(curve, cut)).unwrap_or(last);
+        route.curves.truncate(near + 1);
+        route.curves[near].1 = cut;
+    }
+
+    let mut corners = vec![first];
+    for three in kept.windows(3) {
+        let (a, b, c) = (three[0], three[1], three[2]);
+        if (b.0 - a.0, b.1 - a.1) != (c.0 - b.0, c.1 - b.1) {
+            corners.push(b);
+        }
+    }
+    corners.push(last);
+    route.corners = corners;
+}
+
+/// Moves each title along its border to where the fewest lines cross it.
+fn place_titles(frames: &mut [Frame], routes: &[Route]) {
+    let lines: HashSet<(i32, i32)> =
+        routes.iter().flat_map(|route| route.cells().into_iter().map(|(cell, _)| cell)).collect();
+    for frame in frames {
+        let width = frame.title.width() as i32;
+        let y = frame.rect.y;
+        let last = (frame.rect.x + frame.rect.w - 2 - width).max(frame.rect.x + 2);
+        // One cell more on each side, for the blank beside the title.
+        let crossed = |x: &i32| (x - 1..=x + width).filter(|&x| lines.contains(&(x, y))).count();
+        let x = (frame.rect.x + 2..=last).min_by_key(crossed).unwrap_or(frame.rect.x + 2);
+        frame.title_at = (x, y);
+    }
 }
 
 const LABEL_ATTEMPTS: usize = 4;
@@ -863,14 +1324,20 @@ fn route(
 /// Finds each label a place where it can only be read as its own edge's: on or
 /// beside a stretch of line no other edge uses. Returns the routes whose label
 /// has none; with `is_last` such a label is written over other lines instead.
-fn place_labels(spec: &Spec, boxes: &[Rect], routes: &mut [Route], is_last: bool) -> Vec<usize> {
+fn place_labels(
+    spec: &Spec,
+    boxes: &[Rect],
+    frames: &[Frame],
+    routes: &mut [Route],
+    is_last: bool,
+) -> Vec<usize> {
     type Cell = (i32, i32);
     let paths: Vec<Vec<(Cell, u8)>> = routes.iter().map(Route::cells).collect();
     let mut users: HashMap<Cell, usize> = HashMap::new();
     for &(cell, _) in paths.iter().flatten() {
         *users.entry(cell).or_default() += 1;
     }
-    let mut written: HashSet<Cell> = HashSet::new();
+    let mut written: HashSet<Cell> = frames.iter().flat_map(Frame::border).collect();
     for route in routes.iter() {
         written.extend(route.arrows.iter().map(|&(cell, _)| cell));
         for ((x, y), count) in &route.counts {
@@ -956,7 +1423,7 @@ fn place_labels(spec: &Spec, boxes: &[Rect], routes: &mut [Route], is_last: bool
 }
 
 /// Orders each rank to cross as few links as the sweeps can find.
-fn order_ranks(ranks: &mut [Vec<usize>], up: &[Vec<usize>], down: &[Vec<usize>]) {
+fn order_ranks(ranks: &mut [Vec<usize>], up: &[Vec<usize>], down: &[Vec<usize>], tree: &Tree) {
     let position = |ranks: &[Vec<usize>]| -> HashMap<usize, usize> {
         ranks
             .iter()
@@ -983,26 +1450,44 @@ fn order_ranks(ranks: &mut [Vec<usize>], up: &[Vec<usize>], down: &[Vec<usize>])
         total
     };
 
+    // Where each group stands among the others, as a share of the way across.
+    let members: Vec<Vec<usize>> = (0..tree.len()).map(|group| tree.members(group)).collect();
+    let group_keys = |ranks: &[Vec<usize>]| -> Vec<f64> {
+        let mut share = vec![0.0; up.len()];
+        for rank in ranks {
+            for (i, &v) in rank.iter().enumerate() {
+                share[v] = (i as f64 + 0.5) / rank.len() as f64;
+            }
+        }
+        members.iter().map(|all| mean(all.iter().map(|&v| share[v])).unwrap_or(0.0)).collect()
+    };
+    let places = |ranks: &[Vec<usize>]| -> Vec<f64> {
+        let mut at = vec![0.0; up.len()];
+        for rank in ranks {
+            rank.iter().enumerate().for_each(|(i, &v)| at[v] = i as f64);
+        }
+        at
+    };
+    let (keys, among) = (places(ranks), group_keys(ranks));
+    for rank in ranks.iter_mut() {
+        *rank = tree.arrange(rank, &keys, &among);
+    }
+
     let mut best = ranks.to_vec();
     let mut fewest = crossings(ranks);
     for sweep in 0..24 {
-        let order: Vec<usize> = if sweep % 2 == 0 {
-            (1..ranks.len()).collect()
-        } else {
-            (0..ranks.len().saturating_sub(1)).rev().collect()
-        };
-        for r in order {
-            let at = position(ranks);
-            let toward = if sweep % 2 == 0 { up } else { down };
-            let mut keyed: Vec<(f64, usize)> = ranks[r]
-                .iter()
-                .map(|&v| {
-                    let key = mean(toward[v].iter().map(|n| at[n] as f64)).unwrap_or(at[&v] as f64);
-                    (key, v)
-                })
-                .collect();
-            keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
-            ranks[r] = keyed.into_iter().map(|(_, v)| v).collect();
+        let among = group_keys(ranks);
+        let is_downward = sweep % 2 == 0;
+        for n in 0..ranks.len() {
+            // The first rank only follows the order of the groups.
+            let r = if is_downward { n } else { ranks.len() - 1 - n };
+            let at = places(ranks);
+            let toward = if is_downward { up } else { down };
+            let mut keys = at.clone();
+            for &v in ranks[r].iter().filter(|_| n > 0) {
+                keys[v] = mean(toward[v].iter().map(|&other| at[other])).unwrap_or(at[v]);
+            }
+            ranks[r] = tree.arrange(&ranks[r], &keys, &among);
         }
         let now = crossings(ranks);
         if now < fewest {
@@ -1052,6 +1537,7 @@ pub fn neighbor(layout: &Layout, from: usize, heading: Heading) -> Option<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spec::Group;
 
     fn spec(json: &str) -> Spec {
         Spec::parse(json).unwrap()
@@ -1126,14 +1612,44 @@ mod tests {
                         ..Node::default()
                     });
                 }
+                // Half of them have groups, some inside others.
+                let groups = if n % 4 < 2 { 0 } else { 1 + pick(4) };
+                for g in 0..groups {
+                    spec.groups.push(Group {
+                        id: format!("g{g}"),
+                        label: Some("G".repeat(pick(16))),
+                        parent: (g > 0 && pick(2) == 0).then(|| format!("g{}", pick(g))),
+                        detail: None,
+                    });
+                }
+                for node in &mut spec.nodes {
+                    node.group = (groups > 0 && pick(4) > 0).then(|| format!("g{}", pick(groups)));
+                }
+                spec.complete_groups().unwrap();
                 for _ in 0..pick(nodes * 2) {
-                    let count = |n: usize| ["1", "0..1", "0..*"].get(n).map(|c| c.to_string());
+                    let mut end = || match spec.groups.get(pick(groups * 3 + 1)) {
+                        Some(group) => group.id.clone(),
+                        None => format!("n{}", pick(nodes)),
+                    };
+                    let (from, to) = (end(), end());
+                    let is_group = |id: &str| spec.group(id).is_some();
+                    if (is_group(&from) && spec.is_within(&to, &from))
+                        || (is_group(&to) && spec.is_within(&from, &to))
+                    {
+                        continue;
+                    }
+                    let ends = [is_group(&from), is_group(&to)];
+                    let mut count = |at: usize| {
+                        let count = ["1", "0..1", "0..*"].get(pick(9)).filter(|_| !ends[at]);
+                        count.map(|count| count.to_string())
+                    };
+                    let (from_count, to_count) = (count(0), count(1));
                     spec.edges.push(Edge {
-                        from: format!("n{}", pick(nodes)),
-                        to: format!("n{}", pick(nodes)),
+                        from,
+                        to,
                         label: (pick(3) == 0).then(|| "y".repeat(1 + pick(9))),
-                        from_count: count(pick(9)),
-                        to_count: count(pick(9)),
+                        from_count,
+                        to_count,
                         arrow: [None, Some(Arrow::Both), Some(Arrow::None)][pick(3)],
                         stroke: [Stroke::Solid, Stroke::Dotted, Stroke::Thick][pick(3)],
                     });
@@ -1141,6 +1657,19 @@ mod tests {
                 spec
             })
             .collect()
+    }
+
+    /// The random diagrams, laid out with all the room there is and with less.
+    fn random_layouts() -> impl Iterator<Item = (usize, Spec, Layout)> {
+        random_specs(2000).into_iter().enumerate().map(|(n, spec)| {
+            let room = [
+                Room::default(),
+                Room { is_tight: true, width: None },
+                Room { is_tight: true, width: Some(40) },
+            ][n / 4 % 3];
+            let layout = compute_in(&spec, room);
+            (n, spec, layout)
+        })
     }
 
     /// The groups of edges whose lines meet, by index into the routes.
@@ -1172,8 +1701,7 @@ mod tests {
 
     #[test]
     fn lines_meet_only_where_every_edge_has_the_same_end() {
-        for (n, spec) in random_specs(2000).iter().enumerate() {
-            let layout = compute(spec);
+        for (n, spec, layout) in random_layouts() {
             for group in joined(&layout) {
                 let edges: Vec<&Edge> =
                     group.iter().map(|&i| &spec.edges[layout.routes[i].edge]).collect();
@@ -1197,8 +1725,7 @@ mod tests {
 
     #[test]
     fn lines_and_words_stay_out_of_the_boxes_and_inside_the_drawing() {
-        for (n, spec) in random_specs(2000).iter().enumerate() {
-            let layout = compute(spec);
+        for (n, spec, layout) in random_layouts() {
             let check = |(x, y): (i32, i32)| {
                 assert!(x >= 0 && y >= 0 && x < layout.width && y < layout.height, "diagram {n}");
                 let is_boxed = layout
@@ -1219,10 +1746,63 @@ mod tests {
     }
 
     #[test]
+    fn a_group_holds_its_members_and_nothing_else() {
+        for (n, spec, layout) in random_layouts() {
+            assert_eq!(layout.frames.len(), spec.groups.len());
+            let covers = |a: &Rect, b: &Rect| {
+                a.x < b.x && a.y < b.y && a.x + a.w > b.x + b.w && a.y + a.h > b.y + b.h
+            };
+            let mut tree = Tree::new(&spec).inside_out();
+            tree.reverse();
+            for (&group, frame) in tree.iter().zip(&layout.frames) {
+                let id = &spec.groups[group].id;
+                assert!(frame.rect.x >= 0 && frame.rect.y >= 0, "diagram {n}");
+                assert!(frame.rect.x + frame.rect.w <= layout.width, "diagram {n}");
+                assert!(frame.rect.y + frame.rect.h <= layout.height, "diagram {n}");
+                let nodes = spec.nodes.iter().zip(&layout.nodes).map(|(node, rect)| (&node.id, rect));
+                let others = tree.iter().zip(&layout.frames);
+                let others = others.map(|(&other, frame)| (&spec.groups[other].id, &frame.rect));
+                for (other, rect) in nodes.chain(others).filter(|(other, _)| *other != id) {
+                    if spec.is_within(other, id) {
+                        assert!(covers(&frame.rect, rect), "diagram {n}: {other} is not in {id}");
+                    } else if !spec.is_within(id, other) {
+                        assert!(!overlaps(&frame.rect, rect), "diagram {n}: {other} is in {id}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_crosses_a_border_and_never_runs_along_it() {
+        for (n, _, layout) in random_layouts() {
+            for frame in &layout.frames {
+                let Rect { x, y, w, h } = frame.rect;
+                for ((cx, cy), joins) in layout.routes.iter().flat_map(Route::cells) {
+                    let is_side = (cx == x || cx == x + w - 1) && cy >= y && cy < y + h;
+                    let is_level = (cy == y || cy == y + h - 1) && cx >= x && cx < x + w;
+                    assert!(!is_side || joins == LEFT | RIGHT, "diagram {n}: along a side");
+                    assert!(!is_level || joins == UP | DOWN, "diagram {n}: along a top or bottom");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_to_a_group_stops_at_its_border() {
+        let spec = Spec::parse("flowchart TD\na --> two\nsubgraph two\nb --> c\nend\ntwo --> d").unwrap();
+        let layout = compute(&spec);
+        let frame = layout.frames[0].rect;
+        let into = layout.routes.iter().find(|route| spec.edges[route.edge].to == "two").unwrap();
+        assert_eq!(into.arrows[0].0 .1, frame.y - 1);
+        let out = layout.routes.iter().find(|route| spec.edges[route.edge].from == "two").unwrap();
+        assert_eq!(out.corners[0].1, frame.y + frame.h);
+    }
+
+    #[test]
     fn every_label_and_count_is_legible() {
-        for (n, spec) in random_specs(2000).iter().enumerate() {
-            let layout = compute(spec);
-            let mut written = HashSet::new();
+        for (n, spec, layout) in random_layouts() {
+            let mut written: HashSet<_> = layout.frames.iter().flat_map(Frame::border).collect();
             // Edges that leave together share the count where they do.
             let mut seen = HashSet::new();
             for route in &layout.routes {
@@ -1232,7 +1812,7 @@ mod tests {
                 let words = counts.map(|(at, text)| (*at, text.as_str()));
                 for ((x, y), text) in words.chain(route.label_at.map(|at| (at, label))) {
                     for i in 0..text.len() as i32 {
-                        assert!(written.insert((x + i, y)), "diagram {n}: words overlap");
+                        assert!(written.insert((x + i, y)), "diagram {n}: {text} is written over");
                     }
                 }
             }

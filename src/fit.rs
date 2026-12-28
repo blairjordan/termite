@@ -101,10 +101,7 @@ fn list(spec: &Spec, selected: Option<usize>, width: usize) -> Vec<Vec<Run>> {
         ]);
         for (n, edge) in edges.iter().enumerate() {
             let branch = if n + 1 == edges.len() { "  ╰▶ " } else { "  ├▶ " };
-            let target = spec
-                .index_of(&edge.to)
-                .map_or(edge.to.as_str(), |to| spec.nodes[to].label());
-            let target = clip(target, width.saturating_sub(5));
+            let target = clip(spec.name_of(&edge.to), width.saturating_sub(5));
             let room = width.saturating_sub(5 + target.width() + 2);
             let mut line = vec![run(branch.into(), Some(EDGE), false), run(target, None, false)];
             let words: Vec<String> = edge.label.iter().cloned().chain(edge.counts()).collect();

@@ -8,7 +8,7 @@
 //! %% kind api: service
 //! ```
 
-use crate::spec::{Arrow, Direction, Edge, Node, Spec, Stroke};
+use crate::spec::{Arrow, Direction, Edge, Group, Node, Spec, Stroke};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 
@@ -139,10 +139,8 @@ enum Kind {
 struct Reader {
     spec: Spec,
     index: HashMap<String, usize>,
-    /// The subgraphs the reader is inside, as (id, title).
-    groups: Vec<(String, String)>,
-    /// Titles of all subgraphs, for an edge that names one.
-    titles: HashMap<String, String>,
+    /// The ids of the subgraphs the reader is inside.
+    groups: Vec<String>,
     /// What comments and `click` lines say of a node, which may come first.
     details: Vec<(String, String)>,
     tooltips: Vec<(String, String)>,
@@ -242,25 +240,27 @@ impl Reader {
     }
 
     fn finish(mut self) -> Result<Spec> {
-        // An edge may name a subgraph, which is then a box of its own.
-        for node in &mut self.spec.nodes {
-            if let Some(title) = self.titles.get(&node.id) {
-                node.label.get_or_insert_with(|| title.clone());
-                node.kind.get_or_insert_with(|| "group".to_string());
-            }
-        }
+        // An edge that names a subgraph has made a node of it.
+        let groups: HashMap<String, usize> =
+            self.spec.groups.iter().enumerate().map(|(at, g)| (g.id.clone(), at)).collect();
+        self.spec.nodes.retain(|node| !groups.contains_key(&node.id));
+        self.index =
+            self.spec.nodes.iter().enumerate().map(|(at, node)| (node.id.clone(), at)).collect();
         for (id, kind) in self.classes.iter().chain(&self.kinds) {
             if let Some(&at) = self.index.get(id) {
                 self.spec.nodes[at].kind = Some(kind.clone());
             }
         }
         for (id, _) in self.details.iter().chain(&self.kinds) {
-            if !self.index.contains_key(id) {
-                bail!("a `%%` comment names \"{id}\", which is not a node id");
+            if !self.index.contains_key(id) && !groups.contains_key(id) {
+                bail!("a `%%` comment names \"{id}\", which is not the id of a node or a subgraph");
             }
         }
         for (id, detail) in &self.details {
-            let detail_of = &mut self.spec.nodes[self.index[id]].detail;
+            let detail_of = match self.index.get(id) {
+                Some(&at) => &mut self.spec.nodes[at].detail,
+                None => &mut self.spec.groups[groups[id]].detail,
+            };
             match detail_of {
                 Some(before) => *before = format!("{before}\n{detail}"),
                 None => *detail_of = Some(detail.clone()),
@@ -375,8 +375,13 @@ impl Reader {
             }
             _ => (words(title), words(title)),
         };
-        self.titles.insert(id.clone(), title.clone());
-        self.groups.push((id, title));
+        // One without a name still needs an id.
+        let id = if id.is_empty() { format!("subgraph {}", self.spec.groups.len() + 1) } else { id };
+        if !self.spec.groups.iter().any(|group| group.id == id) {
+            let parent = self.groups.last().cloned();
+            self.spec.groups.push(Group { id: id.clone(), label: Some(title), parent, detail: None });
+        }
+        self.groups.push(id);
     }
 
     /// Nodes joined with `&`, each with its shape and its class.
@@ -385,8 +390,8 @@ impl Reader {
         loop {
             let id = cursor.id()?;
             let at = self.node(&id);
-            if let Some((_, title)) = self.groups.last() {
-                self.spec.nodes[at].group.get_or_insert_with(|| title.clone());
+            if let Some(group) = self.groups.last() {
+                self.spec.nodes[at].group.get_or_insert_with(|| group.clone());
             }
             if let Some((label, kind)) = cursor.shape()? {
                 self.spec.nodes[at].label = Some(label).filter(|label| !label.is_empty());
@@ -898,9 +903,18 @@ mod tests {
             "graph LR\nsubgraph one [Back end]\n direction TB\n a --> b\n subgraph Inner\n  c\n end\nend\nd --> one",
         );
         let groups: Vec<_> = spec.nodes.iter().map(|n| n.group.as_deref()).collect();
-        assert_eq!(groups, [Some("Back end"), Some("Back end"), Some("Inner"), None, None]);
+        assert_eq!(groups, [Some("one"), Some("one"), Some("Inner"), None]);
         assert_eq!(spec.direction, Direction::LeftRight);
-        assert_eq!((spec.nodes[4].label(), spec.nodes[4].kind.as_deref()), ("Back end", Some("group")));
+        assert_eq!(spec.group("one").map(Group::label), Some("Back end"));
+        assert_eq!(spec.group("Inner").and_then(|group| group.parent.as_deref()), Some("one"));
+        assert_eq!((spec.edges[1].to.as_str(), spec.name_of("one")), ("one", "Back end"));
+    }
+
+    #[test]
+    fn a_subgraph_with_nothing_in_it_is_a_node_only_where_an_edge_names_it() {
+        let spec = read("graph TD\nsubgraph one\nend\nsubgraph two\nend\na --> two");
+        let ids: Vec<_> = spec.nodes.iter().map(|node| node.id.as_str()).collect();
+        assert_eq!((ids, spec.groups.len()), (vec!["a", "two"], 0));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::layout::{
 };
 use crate::spec::{Direction, Spec, Stroke};
 use crate::text::is_incident;
-use crate::theme::{hex, kind_color, mix, Rgb, ACCENT, EDGE};
+use crate::theme::{hex, kind_color, mix, Rgb, ACCENT, EDGE, FRAME};
 use anyhow::{anyhow, Result};
 use image::RgbaImage;
 use resvg::{tiny_skia, usvg};
@@ -59,6 +59,27 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
         layout.width as f32 * cw,
         layout.height as f32 * ch
     );
+
+    for frame in &layout.frames {
+        let rect = frame.rect;
+        let _ = write!(
+            out,
+            r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{:.1}" fill="{}" fill-opacity="0.05" stroke="{}" stroke-width="{:.2}"/><text x="{:.1}" y="{:.1}" font-family="{SANS}" font-size="{:.1}" font-weight="bold" fill="{}">{}</text>"#,
+            (rect.x as f32 + 0.5) * cw,
+            (rect.y as f32 + 0.1) * ch,
+            (rect.w as f32 - 1.0) * cw,
+            (rect.h as f32 - 0.4) * ch,
+            ch * 0.4,
+            hex(ink),
+            hex(FRAME),
+            ch * 0.06,
+            frame.title_at.0 as f32 * cw,
+            (frame.title_at.1 as f32 + 0.85) * ch,
+            ch * 0.6,
+            hex(quiet),
+            escape(&frame.title),
+        );
+    }
 
     // A port sits on the cell boundary; a node's border is drawn inside it.
     let place = |port: Port, is_start: bool| -> (f32, f32) {
