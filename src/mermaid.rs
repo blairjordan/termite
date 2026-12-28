@@ -8,9 +8,19 @@
 //! %% detail api: Checks the token, then routes the call.
 //! %% kind api: service
 //! ```
+//!
+//! A node's own diagram is in comments too, or in another file:
+//!
+//! ```text
+//! %% inside api
+//! %%   sequenceDiagram
+//! %%   api->>tokens: look up
+//! %% end inside
+//! %% inside orders: orders.mmd
+//! ```
 
 use crate::charts;
-use crate::spec::{Arrow, Direction, Edge, Group, Node, Spec, Stroke};
+use crate::spec::{Arrow, Direction, Edge, Group, Inside, Node, Spec, Stroke};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 
@@ -21,6 +31,7 @@ pub fn parse(text: &str) -> Result<Spec> {
     // A line that opens a `{`, a quote or a directive may close it lines later.
     let mut lines = text.lines().enumerate().skip(start);
     while let Some((at, line)) = lines.next() {
+        let blanks = line.len() - line.trim_start().len();
         let mut line = line.trim().to_string();
         if line.starts_with("%%{") {
             while !line.contains("}%%") {
@@ -31,6 +42,20 @@ pub fn parse(text: &str) -> Result<Spec> {
             continue;
         }
         if let Some(comment) = line.strip_prefix("%%") {
+            if let ("inside", rest) = split_word(comment) {
+                let (id, file) = id_and_text(rest);
+                let inside = match file {
+                    Some(file) => Inside::File(file.to_string()),
+                    None => {
+                        let text = inner_text(&mut lines)
+                            .with_context(|| format!("line {}: `%% inside {id}`", at + 1))?;
+                        let spec = Spec::parse(&text).with_context(|| format!("inside \"{id}\""))?;
+                        Inside::Diagram(Box::new(spec))
+                    }
+                };
+                reader.insides.push((id.to_string(), inside));
+                continue;
+            }
             reader.note(comment);
             continue;
         }
@@ -48,7 +73,7 @@ pub fn parse(text: &str) -> Result<Spec> {
             Some(Kind::Chart(_)) if reader.is_description(&line) => Ok(()),
             Some(Kind::Chart(chart)) => {
                 // A comment may follow a step on its line.
-                chart.line(line.split(" %%").next().unwrap_or("").trim())
+                chart.indented(blanks, line.split(" %%").next().unwrap_or("").trim())
             }
         };
         read.with_context(|| format!("line {}", at + 1))?;
@@ -59,6 +84,39 @@ pub fn parse(text: &str) -> Result<Spec> {
         _ => {}
     }
     reader.finish()
+}
+
+/// The id a comment names, in quotes or not, and what follows its colon.
+fn id_and_text(rest: &str) -> (&str, Option<&str>) {
+    let (id, text) = match rest.strip_prefix('"').and_then(|quoted| quoted.split_once('"')) {
+        Some((id, rest)) => (id, rest.trim_start().strip_prefix(':')),
+        None => match rest.split_once(':') {
+            Some((id, text)) => (id, Some(text)),
+            None => (rest, None),
+        },
+    };
+    (id.trim(), text.map(str::trim))
+}
+
+/// The diagram written in the comments up to `%% end inside`.
+fn inner_text<'a>(lines: &mut impl Iterator<Item = (usize, &'a str)>) -> Result<String> {
+    let mut text = String::new();
+    for (_, line) in lines {
+        let line = line.trim();
+        let Some(inner) = line.strip_prefix("%%") else {
+            if line.is_empty() {
+                text.push('\n');
+                continue;
+            }
+            break;
+        };
+        if inner.split_whitespace().eq(["end", "inside"]) {
+            return Ok(text);
+        }
+        text.push_str(inner);
+        text.push('\n');
+    }
+    bail!("the diagram is not closed with `%% end inside`")
 }
 
 /// The title in the YAML block at the top, and the line after that block.
@@ -158,6 +216,8 @@ struct Reader {
     tooltips: Vec<(String, String)>,
     kinds: Vec<(String, String)>,
     classes: Vec<(String, String)>,
+    /// The diagrams that nodes open into.
+    insides: Vec<(String, Inside)>,
     /// The entity whose attributes are being read.
     entity: Option<usize>,
     /// Whether the reader is inside an `accDescr { }` block.
@@ -210,7 +270,7 @@ impl Reader {
             _ => match charts::reader(first, rest, &self.directives) {
                 Some(chart) => Ok(Kind::Chart(chart?)),
                 None => bail!(
-                    "termite draws `flowchart`, `erDiagram`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `gitGraph`, `pie` and `xychart-beta`, and this diagram starts with `{first}`"
+                    "termite draws `flowchart`, `erDiagram`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `gitGraph`, `pie`, `xychart-beta`, `mindmap`, `timeline` and `gantt`, and this diagram starts with `{first}`"
                 ),
             },
         }
@@ -229,14 +289,8 @@ impl Reader {
             "kind" => &mut self.kinds,
             _ => return,
         };
-        let id_and_text = match rest.strip_prefix('"') {
-            Some(quoted) => quoted.split_once('"').and_then(|(id, rest)| {
-                Some((id, rest.trim_start().strip_prefix(':')?))
-            }),
-            None => rest.split_once(':'),
-        };
-        if let Some((id, text)) = id_and_text {
-            into.push((id.trim().to_string(), text.trim().to_string()));
+        if let (id, Some(text)) = id_and_text(rest) {
+            into.push((id.to_string(), text.to_string()));
         }
     }
 
@@ -266,6 +320,12 @@ impl Reader {
             if !self.index.contains_key(id) && !groups.contains_key(id) {
                 bail!("a `%%` comment names \"{id}\", which is not the id of a node or a subgraph");
             }
+        }
+        for (id, inside) in std::mem::take(&mut self.insides) {
+            let Some(&at) = self.index.get(&id) else {
+                bail!("`%% inside` names \"{id}\", which is not the id of a node");
+            };
+            self.spec.nodes[at].inside = Some(inside);
         }
         for (id, detail) in &self.details {
             let detail_of = match self.index.get(id) {

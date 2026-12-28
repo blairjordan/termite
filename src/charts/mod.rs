@@ -42,6 +42,12 @@ impl Chart {
 /// Reads one kind of diagram, a line at a time.
 pub trait Reader {
     fn line(&mut self, line: &str) -> Result<()>;
+
+    /// Reads a line that began with this many blanks, for those that count.
+    fn indented(&mut self, _blanks: usize, line: &str) -> Result<()> {
+        self.line(line)
+    }
+
     /// Puts what was read into the diagram.
     fn finish(self: Box<Self>, spec: &mut Spec) -> Result<()>;
 }

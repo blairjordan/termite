@@ -14,7 +14,7 @@
 
 use crate::charts::Mark;
 use crate::groups::{Item, Rules, Tree};
-use crate::spec::{Arrow, Direction, Edge, Head, Node, Spec, Stroke};
+use crate::spec::{Arrow, Direction, Edge, Head, Node, Spec, Stroke, OPENS};
 use crate::tracks::{self, Net};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use unicode_width::UnicodeWidthStr;
@@ -234,7 +234,8 @@ fn node_size(spec: &Spec, at: usize) -> (i32, i32) {
         .max()
         .unwrap_or(0);
     let kind = kind_of(node).map_or(0, |kind| kind.width() + 6);
-    let own = loop_of(spec, at).map_or(0, |text| text.width() + 6);
+    let sign = node.inside.as_ref().map_or(0, |_| OPENS.len() + 1);
+    let own = loop_of(spec, at).map_or(0, |text| text.width() + 6 + sign);
     let width = (text + 4).max(kind).max(own).max(7);
     let height = 2 + label.len() + if rows.is_empty() { 0 } else { rows.len() + 1 };
     (width as i32, height as i32)

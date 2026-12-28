@@ -5,7 +5,7 @@ use crate::charts::{DotShape, Mark, Shape, Tip};
 use crate::layout::{
     clip, kind_of, label_of, label_top, loop_of, rows_of, Heading, Layout, Port, MAX_LABEL,
 };
-use crate::spec::{Head, Spec, Stroke};
+use crate::spec::{Head, Spec, Stroke, OPENS};
 use crate::text::{ink_color, is_incident};
 use crate::theme::{hex, kind_color, mix, Rgb, ACCENT, EDGE, FRAME};
 use anyhow::{anyhow, Result};
@@ -275,6 +275,16 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
                 ch * 0.46,
                 hex(quiet),
                 escape(&own),
+            );
+        }
+        if node.inside.is_some() {
+            let _ = write!(
+                out,
+                r#"<text x="{:.1}" y="{:.1}" font-family="{MONO}" font-size="{:.1}" font-weight="bold" text-anchor="end" fill="{}">{OPENS}</text>"#,
+                x + w - cw * 0.5,
+                y + h - ch * 0.15,
+                ch * 0.5,
+                hex(ACCENT),
             );
         }
         let size = ch * 0.78;

@@ -5,7 +5,7 @@ use crate::layout::{
     clip, kind_of, label_lines, label_top, loop_of, path_cells, rows_of, Heading, Layout, Rect, DOWN,
     LEFT, MAX_LABEL, RIGHT, UP,
 };
-use crate::spec::{Head, Spec, Stroke};
+use crate::spec::{Head, Spec, Stroke, OPENS};
 use crate::theme::{hex, kind_color, series, Rgb, ACCENT, EDGE, FRAME, MUTED};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect as Area;
@@ -435,6 +435,10 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
 
         if let Some(own) = loop_of(spec, i) {
             canvas.write(left + 2, bottom, &format!(" {own} "), Some(MUTED), false);
+        }
+
+        if node.inside.is_some() {
+            canvas.write(right - 1 - OPENS.len() as i32, bottom, OPENS, Some(ACCENT), true);
         }
 
         let border = Some(if is_selected { ACCENT } else { tint });
