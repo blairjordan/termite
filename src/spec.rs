@@ -398,3 +398,40 @@ impl Spec {
         self.nodes.iter().position(|node| node.id == id)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_has_a_diagram_in_a_node_as_an_object_as_mermaid_or_as_a_file() {
+        let spec = Spec::parse(
+            r#"{"nodes":[
+                {"id":"a","inside":{"nodes":[{"id":"x","inside":"pie\n\"y\" : 1"}]}},
+                {"id":"b","inside":"b.mmd"}, {"id":"c"}]}"#,
+        )
+        .unwrap();
+        let (inner, _) = spec.nodes[0].inside.as_ref().unwrap().read(Path::new("")).unwrap();
+        assert!(matches!(&inner.nodes[0].inside, Some(Inside::Diagram(pie)) if pie.chart.is_some()));
+        assert!(matches!(&spec.nodes[1].inside, Some(Inside::File(_))));
+        assert!(spec.nodes[2].inside.is_none());
+
+        let wrong = r#"{"nodes":[{"id":"a","inside":{"nodes":[],"edges":[]}}]}"#;
+        assert!(format!("{:#}", Spec::parse(wrong).unwrap_err()).contains("no nodes"));
+    }
+
+    #[test]
+    fn files_are_found_from_the_diagram_that_names_them_and_may_go_round() {
+        let folder = std::env::temp_dir().join(format!("termite-test-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("more")).unwrap();
+        std::fs::write(folder.join("top.mmd"), "graph TD\na\n%% inside a: more/deep.mmd").unwrap();
+        std::fs::write(folder.join("more/deep.mmd"), "graph TD\nb\n%% inside b: ../top.mmd").unwrap();
+        let (spec, at) = Spec::read(&folder.join("top.mmd")).unwrap();
+        let sound = spec.check_files(&at, &mut HashSet::new());
+        std::fs::remove_file(folder.join("top.mmd")).unwrap();
+        let missing = spec.check_files(&at.join("more"), &mut HashSet::new());
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(sound.is_ok(), "{sound:?}");
+        assert!(format!("{:#}", missing.unwrap_err()).contains("inside \"a\": cannot read"));
+    }
+}

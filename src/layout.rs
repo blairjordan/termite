@@ -123,6 +123,8 @@ pub struct Layout {
     pub frames: Vec<Frame>,
     /// What a chart draws; `None` where the nodes are boxes.
     pub marks: Option<Vec<Mark>>,
+    /// Set where the drawing is a tree.
+    pub family: Option<Family>,
 }
 
 /// The border round a group.
@@ -144,6 +146,33 @@ impl Frame {
         let Rect { x, y, w, h } = self.rect;
         let level = (x..x + w).flat_map(move |x| [(x, y), (x, y + h - 1)]);
         level.chain((y..y + h).flat_map(move |y| [(x, y), (x + w - 1, y)]))
+    }
+}
+
+/// What hangs from what in a drawing that is a tree, for the arrow keys.
+#[derive(Debug, Clone)]
+pub struct Family {
+    pub parent: Vec<Option<usize>>,
+    /// Whether those equally far from the root stand in a column of their own,
+    /// and not every node in one row under the other.
+    pub has_columns: bool,
+}
+
+impl Family {
+    /// Left is toward the root and right away from it. Up and down stay in the
+    /// column where there are columns.
+    fn neighbor(&self, nodes: &[Rect], from: usize, heading: Heading) -> Option<usize> {
+        let row = |node: usize| nodes[node].center().1;
+        let apart = |node: usize| (row(node) - row(from)).abs();
+        let is_next = |&node: &usize| match heading {
+            Heading::Left => self.parent[from] == Some(node),
+            Heading::Right => self.parent[node] == Some(from),
+            Heading::Up | Heading::Down => {
+                let is_that_way = if heading == Heading::Up { row(node) < row(from) } else { row(node) > row(from) };
+                is_that_way && (!self.has_columns || nodes[node].x == nodes[from].x)
+            }
+        };
+        (0..nodes.len()).filter(is_next).min_by(|&a, &b| apart(a).total_cmp(&apart(b)))
     }
 }
 
@@ -1037,7 +1066,7 @@ pub fn compute_within(spec: &Spec, room: Room, most: i32) -> Option<Layout> {
     }
 
     let direction = spec.direction;
-    let mut layout = Layout { direction, width, height, nodes, routes, frames, marks: None };
+    let mut layout = Layout { direction, width, height, nodes, routes, frames, marks: None, family: None };
     if direction.is_backward() {
         layout.turn_back(spec);
     }
@@ -1591,6 +1620,9 @@ fn order_ranks(ranks: &mut [Vec<usize>], up: &[Vec<usize>], down: &[Vec<usize>],
 
 /// The node the selection moves to from `from` when an arrow key is pressed.
 pub fn neighbor(layout: &Layout, from: usize, heading: Heading) -> Option<usize> {
+    if let Some(family) = &layout.family {
+        return family.neighbor(&layout.nodes, from, heading);
+    }
     // A cell is about twice as tall as it is wide.
     let point = |rect: &Rect| {
         let (x, y) = rect.center();

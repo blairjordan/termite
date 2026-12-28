@@ -1,0 +1,31 @@
+---
+title: Shop
+---
+flowchart TD
+  web[Web app] --> api[API gateway]
+  api --> orders[Orders service]
+  orders --> db[(Orders DB)]
+
+  %% detail api: Checks the token, then routes the call.
+  %% kind api: service
+  %% kind orders: service
+
+  %% inside api
+  %%   sequenceDiagram
+  %%     participant web as Web app
+  %%     web->>gateway: GET /orders
+  %%     gateway->>tokens: Is this token good?
+  %%     tokens-->>gateway: Yes, until noon
+  %%     gateway-->>web: 200
+  %%     %% detail message 2: Kept for a minute, so most calls skip it.
+  %% end inside
+
+  %% inside orders
+  %%   stateDiagram-v2
+  %%     [*] --> Placed
+  %%     Placed --> Paid: card is charged
+  %%     Paid --> Sent
+  %%     Sent --> [*]
+  %% end inside
+
+  %% inside db: shop.mmd

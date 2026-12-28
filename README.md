@@ -1,8 +1,8 @@
 # termite
 
 Diagrams in the terminal that you walk with the arrow keys: flows, service
-architectures, entity relationships, sequences, states, classes, git graphs and
-charts.
+architectures, entity relationships, sequences, states, classes, plans, mind maps
+and charts. A node may open into a diagram of its own.
 
 A diagram is a Mermaid file, or a JSON file of nodes and edges (see
 `examples/`). termite draws it as pixels where the terminal has a graphics
@@ -31,8 +31,10 @@ yourself:
 | --- | --- |
 | arrows, `hjkl` | move to the nearest node that way |
 | tab, shift-tab | next, previous node |
-| enter | pick the node and close |
-| `q`, esc | close |
+| enter | open the node's own diagram, or pick the node and close |
+| space | pick the node and close, whether it opens or not |
+| esc, backspace | go back to the diagram this one was opened from |
+| `q` | close; esc does too in the first diagram |
 | `+`, `-`, `0` | zoom (pixels only) |
 | `m` | switch between pixels and characters |
 
@@ -45,7 +47,10 @@ in a narrow terminal when it draws characters. `--json` gives the lines as
 coloured runs for another program to draw. `termite render --out file.png`
 writes a PNG, and `termite check` says whether a diagram is valid. `--mode text` or `--mode pixels` overrides the
 choice of renderer; `--result file` writes
-`{ action, selected, label }` on close.
+`{ action, selected, label, path }` on close, where `path` names the nodes opened
+on the way.
+
+A drawing takes a few milliseconds.
 
 ## Mermaid
 
@@ -59,6 +64,9 @@ choice of renderer; `--result file` writes
 | Git graph | `gitGraph` | commits |
 | Pie, as bars | `pie` | slices |
 | XY chart | `xychart-beta` | categories |
+| Mind map | `mindmap` | ideas |
+| Timeline | `timeline` | periods and events |
+| Gantt chart | `gantt` | tasks and milestones |
 
 Mermaid has no place for the text of the detail panel, so termite takes it from comments. GitHub and
 every other Mermaid program skip those, and draw the same file as usual:
@@ -80,14 +88,35 @@ every other Mermaid program skip those, and draw the same file as usual:
 - The tooltip of a `click` line is the detail of a node that has no other, and
   so is the comment of an entity's attribute.
 
+### A diagram inside a node
+
+A node marked `[+]` opens into a diagram of its own, of any type. Write that in
+comments after the node, or name a file beside this one:
+
+    %% inside api
+    %%   sequenceDiagram
+    %%     web->>gateway: GET /orders
+    %%     gateway->>tokens: Is this token good?
+    %%     %% detail message 2: Kept for a minute.
+    %% end inside
+
+    %% inside db: shop.mmd
+
+An inner diagram may have others inside it, each with one more `%%`. Try
+`termite view examples/inside.mmd`.
+
+### Ids
+
 - In a sequence diagram the messages are `message 1`, `message 2` and so on,
-  and the notes `note 1`. In a pie or an XY chart the id is the label.
+  and the notes `note 1`. In a pie or an XY chart the id is the label,
+  and so it is in a mind map, a timeline and a Gantt chart where nothing else is
+  given. A second one that says the same has a 2 after it.
 
 - A note in a state or a class diagram is shown in the panel of what it is
   about, and not in the drawing.
 
 A `direction` inside a subgraph is not used, and neither are colours from
-`style` and `classDef`.
+`style` and `classDef`. A Gantt chart has no line for today.
 
 ## JSON
 
@@ -104,6 +133,9 @@ A `direction` inside a subgraph is not used, and neither are colours from
 A node with a `group` is drawn in a box of that name. `groups` is a list of
 `{ id, label, parent, detail }` for those that need more than a name, and an
 edge may name a group in place of a node.
+
+A node's `inside` is the diagram it opens into: an object like this one, a text
+of Mermaid, or the name of a file.
 
 `direction` is `TB` (top to bottom, the default), `LR`, `BT` or `RL`. `kind` is free text
 that picks the colour. An edge may also have:

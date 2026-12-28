@@ -169,7 +169,7 @@ impl Canvas {
                         self.put(x, y.floor() as i32, '●', color, false);
                     }
                 }
-                Shape::Text { at, text, is_bold } => {
+                Shape::Text { at, text, is_bold, .. } => {
                     self.write(at.0, at.1, text, color, *is_bold || is_selected);
                 }
                 Shape::Head { at, way, tip } => {
@@ -221,6 +221,7 @@ impl Canvas {
                         DotShape::Round => '●',
                         DotShape::Ring => '◉',
                         DotShape::Square => '■',
+                        DotShape::Diamond => '◆',
                         DotShape::Cross => '✖',
                     };
                     self.put(at.0, at.1, dot, color, is_selected);

@@ -1015,6 +1015,24 @@ mod tests {
     }
 
     #[test]
+    fn a_node_has_its_own_diagram_in_comments_or_in_a_file() {
+        let spec = Spec::parse(
+            "graph TD\n  api --> db\n  %% inside api\n  %%   mindmap\n  %%     root\n\n  %%       leaf\n  %% end inside\n  %% inside db: db.mmd",
+        )
+        .unwrap();
+        let Some(Inside::Diagram(inner)) = &spec.nodes[0].inside else { panic!("{:?}", spec.nodes[0]) };
+        assert_eq!((inner.nodes.len(), inner.edges.len()), (2, 1));
+        assert!(matches!(&spec.nodes[1].inside, Some(Inside::File(name)) if name == "db.mmd"));
+    }
+
+    #[test]
+    fn what_is_wrong_with_an_inner_diagram_is_said() {
+        assert!(refusal("graph TD\na\n%% inside a\n%% pie\nb").contains("end inside"));
+        assert!(refusal("graph TD\na\n%% inside a\n%% graph TD\n%% x[\n%% end inside").contains("inside \"a\": line 2"));
+        assert!(refusal("graph TD\na\n%% inside z: z.mmd").contains("not the id of a node"));
+    }
+
+    #[test]
     fn broken_text_is_refused_and_never_panics() {
         let whole = "graph TD\na[\"é <b>x\"] -- né --> b{y}\nb -.->|z| c@{ shape: cyl }\nsubgraph s [T]\nd:::k & e\nend\nclick a \"u\" \"t\"";
         let er = "erDiagram\nA ||--o{ \"B é\" : \"x\"\nA {\n uuid id PK \"né\"\n}";
@@ -1024,10 +1042,14 @@ mod tests {
         let xy = "xychart-beta horizontal\nx-axis \"é\" [a, \"b, é\"]\ny-axis y -5 --> 9\nbar \"é\" [1, -2]\nline [3, 4]";
         let state = "stateDiagram-v2\n[*] --> é : né\nstate \"B é\" as b {\n[*] --> c:::k\n}\nstate d <<choice>>\nnote right of é : x\nb --> d";
         let class = "classDiagram\nclass é~T~ {\n<<x>>\n+né() int\n}\né \"1\" <|-- \"né\" B : z\nnamespace N {\nclass C\n}";
-        for text in [whole, er, sequence, git, pie, xy, state, class] {
+        let mindmap = "mindmap\n  é((né))\n    a[\"`b\n    c`\"]\n      )d(\n    {{e}}";
+        let timeline = "timeline\ntitle é\nsection né\n2001 é : a : é b\n : c\n10:30 : d";
+        let gantt = "gantt\ndateFormat DD MMM YY\nexcludes weekends\nsection é\na é :crit, x, 01 Feb 26, 3d\nb :y, after x, 1.5M\nc :milestone, 0h\nd :z, after y x, until x";
+        let inside = "graph TD\na --> b\n%% inside a\n%% mindmap\n%%   é\n%% end inside\n%% inside \"b\": é.mmd";
+        for text in [whole, er, sequence, git, pie, xy, state, class, mindmap, timeline, gantt, inside] {
             for (at, _) in text.char_indices() {
                 let _ = Spec::parse(&text[at..]);
-                let kinds = ["graph TD", "erDiagram", "stateDiagram", "classDiagram", "sequenceDiagram", "gitGraph", "pie", "xychart-beta"];
+                let kinds = ["graph TD", "erDiagram", "stateDiagram", "classDiagram", "sequenceDiagram", "gitGraph", "pie", "xychart-beta", "mindmap", "timeline", "gantt"];
                 let texts = kinds.map(|kind| format!("{kind}\n{}", &text[at..]));
                 for text in texts.iter().map(String::as_str).chain([&text[..at]]) {
                     // What can be read can be drawn, whatever it says.

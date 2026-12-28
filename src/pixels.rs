@@ -1,7 +1,7 @@
 //! The diagram drawn as pixels: an SVG built from the layout, rasterised by
 //! resvg, for terminals with a graphics protocol.
 
-use crate::charts::{DotShape, Mark, Shape, Tip};
+use crate::charts::{DotShape, Hold, Mark, Shape, Tip};
 use crate::layout::{
     clip, kind_of, label_of, label_top, loop_of, rows_of, Heading, Layout, Port, MAX_LABEL,
 };
@@ -343,11 +343,16 @@ fn draw_mark(
     let point = |(x, y): (i32, i32)| ((x as f32 + 0.5) * cw, (y as f32 + 0.5) * ch);
     let thin = ch * if is_selected { 0.12 } else { 0.07 };
     // Words on a line of the drawing hide it; those in a box have no need to.
-    let text = |out: &mut String, x: f32, y: f32, back: Rgb, is_bold: bool, words: &str| {
+    let text = |out: &mut String, x: f32, y: f32, hold: Hold, back: Rgb, is_bold: bool, words: &str| {
+        let anchor = match hold {
+            Hold::Start => "start",
+            Hold::Middle => "middle",
+            Hold::End => "end",
+        };
         let weight = if is_bold { "bold" } else { "normal" };
         let _ = write!(
             out,
-            r#"<text x="{x:.1}" y="{:.1}" font-family="{SANS}" font-size="{:.1}" font-weight="{weight}" text-anchor="middle" fill="{color}" stroke="{}" stroke-width="{:.1}" paint-order="stroke">{}</text>"#,
+            r#"<text x="{x:.1}" y="{:.1}" font-family="{SANS}" font-size="{:.1}" font-weight="{weight}" text-anchor="{anchor}" fill="{color}" stroke="{}" stroke-width="{:.1}" paint-order="stroke">{}</text>"#,
             y + ch * 0.24,
             ch * 0.68,
             hex(back),
@@ -356,10 +361,15 @@ fn draw_mark(
         );
     };
     let _ = match &mark.shape {
-        Shape::Text { at, text: words, is_bold } => {
-            // Placed by its middle, as letters here are narrower than a cell.
-            let x = (at.0 as f32 + words.width() as f32 / 2.0) * cw;
-            text(out, x, (at.1 as f32 + 0.5) * ch, background, *is_bold || is_selected, words.trim());
+        Shape::Text { at, text: words, is_bold, hold } => {
+            // Letters here are narrower than a cell.
+            let share = match hold {
+                Hold::Start => 0.0,
+                Hold::Middle => 0.5,
+                Hold::End => 1.0,
+            };
+            let x = (at.0 as f32 + words.width() as f32 * share) * cw;
+            text(out, x, (at.1 as f32 + 0.5) * ch, *hold, background, *is_bold || is_selected, words.trim());
             Ok(())
         }
         Shape::Line { from, to, stroke } => {
@@ -421,7 +431,7 @@ fn draw_mark(
             let fill = mix(background, tint, 0.15);
             for (n, line) in lines.iter().enumerate() {
                 let x = (rect.x as f32 + rect.w as f32 / 2.0) * cw;
-                text(out, x, (rect.y as f32 + 1.5 + n as f32) * ch, fill, true, line);
+                text(out, x, (rect.y as f32 + 1.5 + n as f32) * ch, Hold::Middle, fill, true, line);
             }
             Ok(())
         }
@@ -477,6 +487,11 @@ fn draw_mark(
                     y - size,
                     size * 2.0,
                     size * 2.0,
+                ),
+                DotShape::Diamond => write!(
+                    out,
+                    r#"<path d="M{:.1} {y:.1}L{x:.1} {:.1}L{:.1} {y:.1}L{x:.1} {:.1}Z" fill="{color}"/>"#,
+                    x - size * 1.2, y - size * 1.2, x + size * 1.2, y + size * 1.2,
                 ),
                 DotShape::Cross => write!(
                     out,

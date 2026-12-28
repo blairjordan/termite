@@ -8,14 +8,18 @@
 //! detail panel and `%%` comments work the same in all of them.
 
 mod class;
+mod dates;
+mod gantt;
 mod git;
+mod mindmap;
 mod pie;
 mod sequence;
 mod state;
+mod timeline;
 mod xy;
 
 use crate::layout::{Frame, Heading, Layout, Rect};
-use crate::spec::{Direction, Spec, Stroke};
+use crate::spec::{Direction, Node, Spec, Stroke};
 use anyhow::Result;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -25,6 +29,9 @@ pub enum Chart {
     Pie(pie::Pie),
     Xy(xy::Xy),
     Git(git::Git),
+    Mindmap(mindmap::Mindmap),
+    Timeline(timeline::Timeline),
+    Gantt(gantt::Gantt),
 }
 
 impl Chart {
@@ -35,6 +42,9 @@ impl Chart {
             Chart::Pie(chart) => chart.layout(spec, width),
             Chart::Xy(chart) => chart.layout(spec, width),
             Chart::Git(chart) => chart.layout(spec, width),
+            Chart::Mindmap(chart) => chart.layout(spec, width),
+            Chart::Timeline(chart) => chart.layout(spec, width),
+            Chart::Gantt(chart) => chart.layout(spec, width),
         }
     }
 }
@@ -64,6 +74,9 @@ pub fn reader(name: &str, rest: &str, directives: &str) -> Option<Result<Box<dyn
         "classDiagram" | "classDiagram-v2" => boxed(class::Reader::new(rest)),
         "pie" => boxed(pie::Reader::new(rest)),
         "xychart-beta" | "xychart" => boxed(xy::Reader::new(rest)),
+        "mindmap" => boxed(mindmap::Reader::new(rest)),
+        "timeline" => boxed(timeline::Reader::new(rest)),
+        "gantt" => boxed(gantt::Reader::new(rest)),
         "gitGraph" => boxed(git::Reader::new(rest, directives)),
         _ => return None,
     })
@@ -95,12 +108,21 @@ pub enum DotShape {
     Round,
     Ring,
     Square,
+    Diamond,
     Cross,
+}
+
+/// Which part of a text keeps its place where letters are narrower than cells.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hold {
+    Start,
+    Middle,
+    End,
 }
 
 #[derive(Debug, Clone)]
 pub enum Shape {
-    Text { at: (i32, i32), text: String, is_bold: bool },
+    Text { at: (i32, i32), text: String, is_bold: bool, hold: Hold },
     /// A level or an upright line, its ends included.
     Line { from: (i32, i32), to: (i32, i32), stroke: Stroke },
     Head { at: (i32, i32), way: Heading, tip: Tip },
@@ -143,7 +165,12 @@ impl Sheet {
     }
 
     fn text(&mut self, at: (i32, i32), text: impl Into<String>, ink: Ink, node: Option<usize>) {
-        self.put(Shape::Text { at, text: text.into(), is_bold: false }, ink, node);
+        self.put(Shape::Text { at, text: text.into(), is_bold: false, hold: Hold::Middle }, ink, node);
+    }
+
+    /// Words that begin in the same column as those above and below them.
+    fn entry(&mut self, at: (i32, i32), text: impl Into<String>, is_bold: bool, ink: Ink, node: Option<usize>) {
+        self.put(Shape::Text { at, text: text.into(), is_bold, hold: Hold::Start }, ink, node);
     }
 
     fn line(&mut self, from: (i32, i32), to: (i32, i32), stroke: Stroke, ink: Ink, node: Option<usize>) {
@@ -186,6 +213,7 @@ impl Sheet {
             routes: Vec::new(),
             frames: self.frames,
             marks: Some(self.marks),
+            family: None,
         }
     }
 }
@@ -270,6 +298,16 @@ fn widest(lines: &[String]) -> i32 {
     lines.iter().map(|line| line.width()).max().unwrap_or(0) as i32
 }
 
+/// `id`, or with a number after it where a node has it already: a mind map may
+/// say the same thing twice.
+fn unique(nodes: &[Node], id: String) -> String {
+    let is_taken = |id: &str| nodes.iter().any(|node| node.id == id);
+    if !is_taken(&id) {
+        return id;
+    }
+    (2..).map(|n| format!("{id} {n}")).find(|id| !is_taken(id)).unwrap_or(id)
+}
+
 /// A number with no more digits than it needs.
 fn number(value: f64) -> String {
     let text = format!("{value:.2}");
@@ -294,11 +332,14 @@ mod tests {
         drawing.lines.iter().map(line).collect()
     }
 
-    const EXAMPLES: [(&str, &str); 4] = [
+    const EXAMPLES: [(&str, &str); 7] = [
         ("sequence", include_str!("../../examples/login.mmd")),
         ("git", include_str!("../../examples/release.mmd")),
         ("pie", include_str!("../../examples/languages.mmd")),
         ("xy", include_str!("../../examples/revenue.mmd")),
+        ("mindmap", include_str!("../../examples/launch.mmd")),
+        ("timeline", include_str!("../../examples/terminals.mmd")),
+        ("gantt", include_str!("../../examples/plan.mmd")),
     ];
 
     #[test]
