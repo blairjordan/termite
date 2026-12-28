@@ -624,7 +624,7 @@ pub fn compute_in(spec: &Spec, room: Room) -> Layout {
     if let Some(chart) = &spec.chart {
         return chart.layout(spec, room.width);
     }
-    let is_down = spec.direction == Direction::TopBottom;
+    let is_down = spec.direction.is_upright();
     let mut tree = Tree::new(spec);
     let count = spec.nodes.len();
     let index: HashMap<&str, usize> = spec
@@ -986,7 +986,6 @@ pub fn compute_in(spec: &Spec, room: Room) -> Layout {
     }
 
     let nodes: Vec<Rect> = vertices[..count].iter().map(|v| v.rect(is_down)).collect();
-    place_titles(&mut frames, &routes);
     let closed = |&(_, high): &(i32, i32)| high + 1;
     let across_end = vertices.iter().map(|v| v.across_at + v.across).chain(borders.iter().map(closed));
     let across_end = across_end.max().unwrap_or(0);
@@ -1014,7 +1013,61 @@ pub fn compute_in(spec: &Spec, room: Room) -> Layout {
         }
     }
 
-    Layout { direction: spec.direction, width, height, nodes, routes, frames, marks: None }
+    let direction = spec.direction;
+    let mut layout = Layout { direction, width, height, nodes, routes, frames, marks: None };
+    if direction.is_backward() {
+        layout.turn_back(spec);
+    }
+    place_titles(&mut layout.frames, &layout.routes);
+    layout
+}
+
+impl Layout {
+    /// Mirrors a layout that was made to run down or right, so that it runs up
+    /// or left. Words keep the way they read.
+    fn turn_back(&mut self, spec: &Spec) {
+        let is_down = self.direction.is_upright();
+        let (width, height) = (self.width, self.height);
+        // A cell, or the first of a word of `w` cells.
+        let cell = |(x, y): (i32, i32), w: i32| {
+            if is_down { (x, height - 1 - y) } else { (width - x - w, y) }
+        };
+        let rect = |rect: &mut Rect| {
+            if is_down {
+                rect.y = height - rect.y - rect.h;
+            } else {
+                rect.x = width - rect.x - rect.w;
+            }
+        };
+        self.nodes.iter_mut().for_each(rect);
+        self.frames.iter_mut().for_each(|frame| rect(&mut frame.rect));
+        for route in &mut self.routes {
+            route.corners.iter_mut().for_each(|at| *at = cell(*at, 1));
+            for (at, heading) in &mut route.arrows {
+                *at = cell(*at, 1);
+                *heading = match *heading {
+                    Heading::Up if is_down => Heading::Down,
+                    Heading::Down if is_down => Heading::Up,
+                    Heading::Left if !is_down => Heading::Right,
+                    Heading::Right if !is_down => Heading::Left,
+                    other => other,
+                };
+            }
+            for (at, count) in &mut route.counts {
+                *at = cell(*at, count.width() as i32);
+            }
+            if let (Some(at), Some(label)) = (&mut route.label_at, &spec.edges[route.edge].label) {
+                *at = cell(*at, clip(label, MAX_LABEL).width() as i32);
+            }
+            for port in route.curves.iter_mut().flat_map(|(from, to)| [from, to]) {
+                if is_down {
+                    port.y = height as f32 - port.y;
+                } else {
+                    port.x = width as f32 - port.x;
+                }
+            }
+        }
+    }
 }
 
 fn title_of(spec: &Spec, group: usize) -> String {
@@ -1585,7 +1638,7 @@ mod tests {
     #[test]
     fn nodes_never_overlap_in_either_direction() {
         let text = include_str!("../examples/services.json");
-        for direction in ["TB", "LR"] {
+        for direction in ["TB", "LR", "BT", "RL"] {
             let spec = spec(&text.replace("\"TB\"", &format!("\"{direction}\"")));
             let layout = compute(&spec);
             for (i, a) in layout.nodes.iter().enumerate() {
@@ -1609,6 +1662,17 @@ mod tests {
         // The self edge has no route; the edge closing the cycle points back up.
         assert_eq!(layout.routes.len(), 3);
         assert_eq!(layout.routes[2].arrows[0].1, Heading::Up);
+    }
+
+    #[test]
+    fn up_and_left_put_the_first_node_last() {
+        for (direction, heading) in [("BT", Heading::Up), ("RL", Heading::Left)] {
+            let spec = Spec::parse(&format!("flowchart {direction}\na -->|yes| b")).unwrap();
+            let layout = compute(&spec);
+            let (a, b) = (layout.nodes[0].center(), layout.nodes[1].center());
+            assert!(if direction == "BT" { a.1 > b.1 } else { a.0 > b.0 });
+            assert_eq!(layout.routes[0].arrows[0].1, heading);
+        }
     }
 
     #[test]
@@ -1636,7 +1700,12 @@ mod tests {
             .map(|n| {
                 let nodes = 2 + pick(9);
                 let mut spec = Spec {
-                    direction: if n % 2 == 0 { Direction::TopBottom } else { Direction::LeftRight },
+                    direction: match (n % 2 == 0, n % 5 == 0) {
+                        (true, false) => Direction::TopBottom,
+                        (true, true) => Direction::BottomTop,
+                        (false, false) => Direction::LeftRight,
+                        (false, true) => Direction::RightLeft,
+                    },
                     ..Spec::default()
                 };
                 for i in 0..nodes {

@@ -208,13 +208,7 @@ impl super::Reader for Reader {
             "}" => {
                 self.namespace.take().context("a `}` closes nothing")?;
             }
-            "direction" => {
-                self.spec.direction = match rest {
-                    "LR" | "RL" => Direction::LeftRight,
-                    "TB" | "TD" | "BT" => Direction::TopBottom,
-                    _ => bail!("\"{rest}\" is not a direction"),
-                };
-            }
+            "direction" => self.spec.direction = Direction::named(rest)?,
             "namespace" => {
                 let id = rest.strip_suffix('{').context("a namespace opens with `{`")?.trim();
                 if !self.spec.groups.iter().any(|group| group.id == id) {

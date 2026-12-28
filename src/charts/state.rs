@@ -129,11 +129,7 @@ impl super::Reader for Reader {
             }
             "state" => self.declare(rest)?,
             "direction" => {
-                let direction = match rest {
-                    "LR" | "RL" => Direction::LeftRight,
-                    "TB" | "TD" | "BT" => Direction::TopBottom,
-                    _ => bail!("\"{rest}\" is not a direction"),
-                };
+                let direction = Direction::named(rest)?;
                 if self.open.is_empty() {
                     self.spec.direction = direction;
                 }

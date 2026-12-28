@@ -15,6 +15,33 @@ pub enum Direction {
     /// Ranks run left to right.
     #[serde(rename = "LR", alias = "lr", alias = "right")]
     LeftRight,
+    #[serde(rename = "BT", alias = "bt", alias = "up")]
+    BottomTop,
+    #[serde(rename = "RL", alias = "rl", alias = "left")]
+    RightLeft,
+}
+
+impl Direction {
+    /// Reads Mermaid's name for a direction.
+    pub fn named(name: &str) -> Result<Self> {
+        Ok(match name {
+            "" | "TB" | "TD" | "v" => Direction::TopBottom,
+            "BT" | "^" => Direction::BottomTop,
+            "LR" | ">" => Direction::LeftRight,
+            "RL" | "<" => Direction::RightLeft,
+            _ => bail!("\"{name}\" is not a direction"),
+        })
+    }
+
+    /// Whether a rank runs across the page, and the next is above or below.
+    pub fn is_upright(self) -> bool {
+        matches!(self, Direction::TopBottom | Direction::BottomTop)
+    }
+
+    /// Whether the first rank is at the bottom or on the right.
+    pub fn is_backward(self) -> bool {
+        matches!(self, Direction::BottomTop | Direction::RightLeft)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

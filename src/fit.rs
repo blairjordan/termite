@@ -78,6 +78,8 @@ fn turned(spec: &Spec) -> Spec {
     let direction = match spec.direction {
         Direction::TopBottom => Direction::LeftRight,
         Direction::LeftRight => Direction::TopBottom,
+        Direction::BottomTop => Direction::RightLeft,
+        Direction::RightLeft => Direction::BottomTop,
     };
     Spec { direction, ..spec.clone() }
 }
@@ -150,7 +152,7 @@ fn ways(spec: &Spec, width: usize) -> impl Iterator<Item = Fitted> + '_ {
         width: Some(columns / 4 * share),
         title: None,
     };
-    let is_down = spec.direction == Direction::TopBottom;
+    let is_down = spec.direction.is_upright();
     // Only a diagram that runs down has ranks that can be broken.
     let down = move |spec: Spec| if is_down { spec } else { turned(&spec) };
     type Way<'a> = (Form, Box<dyn Fn() -> Spec + 'a>, Room);

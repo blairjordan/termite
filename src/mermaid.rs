@@ -217,11 +217,7 @@ impl Reader {
     }
 
     fn direction(&mut self, name: &str) -> Result<()> {
-        self.spec.direction = match name {
-            "" | "TB" | "TD" | "BT" | "v" | "^" => Direction::TopBottom,
-            "LR" | "RL" | ">" | "<" => Direction::LeftRight,
-            _ => bail!("\"{name}\" is not a direction"),
-        };
+        self.spec.direction = Direction::named(name)?;
         Ok(())
     }
 

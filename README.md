@@ -1,7 +1,8 @@
 # termite
 
 Diagrams in the terminal that you walk with the arrow keys: flows, service
-architectures, entity relationships, sequences, git graphs and charts.
+architectures, entity relationships, sequences, states, classes, git graphs and
+charts.
 
 A diagram is a Mermaid file, or a JSON file of nodes and edges (see
 `examples/`). termite draws it as pixels where the terminal has a graphics
@@ -53,6 +54,8 @@ choice of renderer; `--result file` writes
 | Flowchart, with subgraphs | `flowchart`, `graph` | nodes |
 | Entity relationship | `erDiagram` | entities |
 | Sequence | `sequenceDiagram` | participants, messages and notes |
+| State | `stateDiagram-v2` | states |
+| Class | `classDiagram` | classes |
 | Git graph | `gitGraph` | commits |
 | Pie, as bars | `pie` | slices |
 | XY chart | `xychart-beta` | categories |
@@ -80,8 +83,11 @@ every other Mermaid program skip those, and draw the same file as usual:
 - In a sequence diagram the messages are `message 1`, `message 2` and so on,
   and the notes `note 1`. In a pie or an XY chart the id is the label.
 
-`BT` is drawn as `TB`, and `RL` as `LR`. A `direction` inside a subgraph is not
-used, and neither are colours from `style` and `classDef`.
+- A note in a state or a class diagram is shown in the panel of what it is
+  about, and not in the drawing.
+
+A `direction` inside a subgraph is not used, and neither are colours from
+`style` and `classDef`.
 
 ## JSON
 
@@ -99,13 +105,14 @@ A node with a `group` is drawn in a box of that name. `groups` is a list of
 `{ id, label, parent, detail }` for those that need more than a name, and an
 edge may name a group in place of a node.
 
-`direction` is `TB` (top to bottom, the default) or `LR`. `kind` is free text
+`direction` is `TB` (top to bottom, the default), `LR`, `BT` or `RL`. `kind` is free text
 that picks the colour. An edge may also have:
 
 - `from_count` and `to_count`: how many there are at each end, such as `1`,
   `0..1` or `0..*`
-- `arrow`: `forward`, `none` or `both`. The default is `forward`, or `none` for
-  an edge with counts
+- `arrow`: `forward`, `back`, `none` or `both`. The default is `forward`, or
+  `none` for an edge with counts
+- `head`: `arrow` (the default), `triangle`, `diamond` or `open-diamond`
 - `stroke`: `solid` (the default), `dotted` or `thick`
 
 ## With Claude Code

@@ -5,7 +5,7 @@ use crate::charts::{DotShape, Mark, Shape, Tip};
 use crate::layout::{
     clip, kind_of, label_of, label_top, loop_of, rows_of, Heading, Layout, Port, MAX_LABEL,
 };
-use crate::spec::{Direction, Head, Spec, Stroke};
+use crate::spec::{Head, Spec, Stroke};
 use crate::text::{ink_color, is_incident};
 use crate::theme::{hex, kind_color, mix, Rgb, ACCENT, EDGE, FRAME};
 use anyhow::{anyhow, Result};
@@ -50,7 +50,7 @@ fn is_dark(color: Rgb) -> bool {
 /// The whole diagram as an SVG, one cell of the layout being `cell` pixels.
 pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), background: Rgb) -> String {
     let (cw, ch) = cell;
-    let is_down = layout.direction == Direction::TopBottom;
+    let is_down = layout.direction.is_upright();
     let (inset_x, inset_y) = (cw * 0.5, ch * 0.3);
     let ink: Rgb = if is_dark(background) { (233, 237, 245) } else { (22, 26, 34) };
     let quiet = mix(ink, background, 0.38);
@@ -98,7 +98,7 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
     let place = |port: Port, is_start: bool| -> (f32, f32) {
         let (mut x, mut y) = (port.x * cw, port.y * ch);
         if port.is_node {
-            let toward = if is_start { -1.0 } else { 1.0 };
+            let toward = if is_start != layout.direction.is_backward() { -1.0 } else { 1.0 };
             if is_down {
                 y += toward * inset_y;
             } else {
@@ -143,12 +143,16 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
             let last = route.curves[route.curves.len() - 1].1;
             let size = ch * 0.42;
             for (_, heading) in &route.arrows {
-                let (tip, along, across) = match heading {
-                    Heading::Down => (place(last, false), (0.0, -1.0), (1.0, 0.0)),
-                    Heading::Right => (place(last, false), (-1.0, 0.0), (0.0, 1.0)),
-                    Heading::Up => (place(first, true), (0.0, 1.0), (1.0, 0.0)),
-                    Heading::Left => (place(first, true), (1.0, 0.0), (0.0, 1.0)),
+                let (along, across) = match heading {
+                    Heading::Down => ((0.0, -1.0), (1.0, 0.0)),
+                    Heading::Right => ((-1.0, 0.0), (0.0, 1.0)),
+                    Heading::Up => ((0.0, 1.0), (1.0, 0.0)),
+                    Heading::Left => ((1.0, 0.0), (0.0, 1.0)),
                 };
+                // The path runs from the lower rank to the higher.
+                let is_ahead = matches!(heading, Heading::Down | Heading::Right);
+                let is_at_end = is_ahead != layout.direction.is_backward();
+                let tip = if is_at_end { place(last, false) } else { place(first, true) };
                 let base = (tip.0 + along.0 * size, tip.1 + along.1 * size);
                 let half = size * 0.55;
                 let head = spec.edges[route.edge].head;
