@@ -1,5 +1,6 @@
 //! The diagram a caller hands in: nodes, edges and a direction.
 
+use crate::mermaid;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -15,7 +16,7 @@ pub enum Direction {
     LeftRight,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Node {
     pub id: String,
     #[serde(default)]
@@ -29,6 +30,9 @@ pub struct Node {
     /// Lines listed inside the box, such as an entity's columns.
     #[serde(default, alias = "fields")]
     pub rows: Vec<String>,
+    /// The name of the subgraph the node was written in.
+    #[serde(default)]
+    pub group: Option<String>,
     /// The label broken into lines, where it is drawn in less room.
     #[serde(skip)]
     pub lines: Vec<String>,
@@ -40,15 +44,66 @@ impl Node {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Which ends of an edge have an arrowhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Arrow {
+    Forward,
+    None,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stroke {
+    #[default]
+    Solid,
+    Dotted,
+    Thick,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Edge {
     pub from: String,
     pub to: String,
     #[serde(default)]
     pub label: Option<String>,
+    /// How many of `from` one `to` has, such as `1` or `0..*`.
+    #[serde(default)]
+    pub from_count: Option<String>,
+    /// How many of `to` one `from` has.
+    #[serde(default)]
+    pub to_count: Option<String>,
+    #[serde(default)]
+    pub arrow: Option<Arrow>,
+    #[serde(default)]
+    pub stroke: Stroke,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+impl Edge {
+    /// An edge that says how many has no arrowhead unless it asks for one.
+    pub fn arrow(&self) -> Arrow {
+        self.arrow.unwrap_or(if self.from_count.is_some() || self.to_count.is_some() {
+            Arrow::None
+        } else {
+            Arrow::Forward
+        })
+    }
+
+    /// Both counts in one line, for where the edge is written and not drawn.
+    pub fn counts(&self) -> Option<String> {
+        match (&self.from_count, &self.to_count) {
+            (None, None) => None,
+            (from, to) => Some(format!(
+                "{} to {}",
+                from.as_deref().unwrap_or("?"),
+                to.as_deref().unwrap_or("?")
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Spec {
     #[serde(default)]
     pub title: Option<String>,
@@ -60,8 +115,14 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// Reads a diagram written as JSON or as Mermaid.
     pub fn parse(text: &str) -> Result<Self> {
-        let spec: Spec = serde_json::from_str(text)?;
+        let text = text.trim_start_matches('\u{feff}');
+        let spec: Spec = if text.trim_start().starts_with('{') {
+            serde_json::from_str(text)?
+        } else {
+            mermaid::parse(text)?
+        };
         spec.validate()?;
         Ok(spec)
     }

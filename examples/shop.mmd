@@ -1,0 +1,29 @@
+---
+title: Shop
+---
+erDiagram
+    CUSTOMER ||--o{ ORDER : places
+    ORDER ||--|{ LINE_ITEM : contains
+    PRODUCT ||--o{ LINE_ITEM : "is sold as"
+    CUSTOMER |o--o{ CUSTOMER : refers
+
+    CUSTOMER {
+        uuid id PK
+        text email UK "stored in lower case"
+    }
+    ORDER {
+        uuid id PK
+        uuid customer_id FK
+    }
+    LINE_ITEM {
+        uuid order_id PK, FK
+        uuid product_id PK, FK
+        int quantity
+    }
+    PRODUCT {
+        uuid id PK
+        text name
+    }
+
+    %% detail CUSTOMER: A person with an account.
+    %% detail ORDER: One checkout. It never changes after payment.

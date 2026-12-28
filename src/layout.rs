@@ -5,13 +5,27 @@
 //! rank minimise the squared distance to the neighbours' centres. Both
 //! renderers draw from the same cells, so keyboard navigation is one piece of
 //! code.
+//!
+//! Two edges share a line only where the picture still says which node leads
+//! to which: edges out of one node share the way out, and edges into one node
+//! share the way in when each comes from a line of its own. `tracks` keeps all
+//! others apart, so that they meet only by crossing.
 
-use crate::spec::{Direction, Node, Spec};
-use std::collections::{HashMap, VecDeque};
+use crate::spec::{Arrow, Direction, Edge, Node, Spec, Stroke};
+use crate::tracks::{self, Net};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use unicode_width::UnicodeWidthStr;
 
-const MAX_LABEL: usize = 40;
+pub const MAX_LABEL: usize = 40;
 const MAX_ROW: usize = 46;
+const MAX_COUNT: usize = 8;
+/// How far apart two nodes are pushed to make room for an edge's label.
+const MAX_LABEL_GAP: i32 = 24;
+
+pub const UP: u8 = 1;
+pub const DOWN: u8 = 2;
+pub const LEFT: u8 = 4;
+pub const RIGHT: u8 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -47,10 +61,37 @@ pub struct Route {
     pub corners: Vec<(i32, i32)>,
     /// The same path as one curve per gap between ranks.
     pub curves: Vec<(Port, Port)>,
-    /// The cell of the arrowhead and the way it points.
-    pub arrow: ((i32, i32), Heading),
+    /// The cell of each arrowhead and the way it points.
+    pub arrows: Vec<((i32, i32), Heading)>,
+    /// How many there are at an end, and the first cell it is written in.
+    pub counts: Vec<((i32, i32), String)>,
     /// The first cell of the edge's label, when it has one.
     pub label_at: Option<(i32, i32)>,
+}
+
+impl Route {
+    /// The cells of the path in order, each with the neighbours it joins.
+    pub fn cells(&self) -> Vec<((i32, i32), u8)> {
+        let mut cells = vec![(self.corners[0], 0)];
+        for pair in self.corners.windows(2) {
+            let (mut at, to) = (pair[0], pair[1]);
+            let step = ((to.0 - at.0).signum(), (to.1 - at.1).signum());
+            let (ahead, behind) = match step {
+                (1, _) => (RIGHT, LEFT),
+                (-1, _) => (LEFT, RIGHT),
+                (_, 1) => (DOWN, UP),
+                _ => (UP, DOWN),
+            };
+            while at != to {
+                if let Some(last) = cells.last_mut() {
+                    last.1 |= ahead;
+                }
+                at = (at.0 + step.0, at.1 + step.1);
+                cells.push((at, behind));
+            }
+        }
+        cells
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,8 +153,29 @@ pub fn kind_of(node: &Node) -> Option<String> {
         .map(|kind| clip(kind, 16))
 }
 
+/// What the bottom border says of the edges from a node to itself.
+pub fn loop_of(spec: &Spec, node: usize) -> Option<String> {
+    let id = &spec.nodes[node].id;
+    let mut loops = spec.edges.iter().filter(|edge| edge.from == *id && edge.to == *id).peekable();
+    loops.peek()?;
+    let labels: Vec<&str> = loops.filter_map(|edge| edge.label.as_deref()).collect();
+    Some(clip(format!("↺ {}", labels.join(", ")).trim_end(), MAX_LABEL))
+}
+
+/// The row of the box's first label line. A box made taller than its text, to
+/// give each of its edges a row, has the text in its middle.
+pub fn label_top(node: &Node, rect: &Rect) -> i32 {
+    let spare = if node.rows.is_empty() { rect.h - 2 - label_lines(node).len() as i32 } else { 0 };
+    rect.y + 1 + spare.max(0) / 2
+}
+
+fn count_width(count: &Option<String>) -> i32 {
+    count.as_ref().map_or(0, |count| clip(count, MAX_COUNT).width() as i32)
+}
+
 /// A node's box in cells: a border, the label, and its rows under a rule.
-fn node_size(node: &Node) -> (i32, i32) {
+fn node_size(spec: &Spec, at: usize) -> (i32, i32) {
+    let node = &spec.nodes[at];
     let rows = rows_of(node);
     let label = label_lines(node);
     let text = rows
@@ -123,9 +185,172 @@ fn node_size(node: &Node) -> (i32, i32) {
         .max()
         .unwrap_or(0);
     let kind = kind_of(node).map_or(0, |kind| kind.width() + 6);
-    let width = (text + 4).max(kind).max(7);
+    let own = loop_of(spec, at).map_or(0, |text| text.width() + 6);
+    let width = (text + 4).max(kind).max(own).max(7);
     let height = 2 + label.len() + if rows.is_empty() { 0 } else { rows.len() + 1 };
     (width as i32, height as i32)
+}
+
+/// An edge as the layout sees it: always from the lower rank to the higher.
+#[derive(Debug, Clone, Copy)]
+struct Link {
+    edge: usize,
+    from: usize,
+    to: usize,
+    /// Whether the edge itself runs the other way.
+    is_reversed: bool,
+}
+
+impl Link {
+    fn label_width(&self, spec: &Spec) -> Option<i32> {
+        let label = spec.edges[self.edge].label.as_ref()?;
+        Some(clip(label, MAX_LABEL).width() as i32)
+    }
+
+    /// Whether the start and the end of the link have an arrowhead.
+    fn heads(&self, edge: &Edge) -> (bool, bool) {
+        match (edge.arrow(), self.is_reversed) {
+            (Arrow::None, _) => (false, false),
+            (Arrow::Both, _) => (true, true),
+            (Arrow::Forward, false) => (false, true),
+            (Arrow::Forward, true) => (true, false),
+        }
+    }
+
+    /// How many there are at the start and at the end of the link.
+    fn counts<'a>(&self, edge: &'a Edge) -> (&'a Option<String>, &'a Option<String>) {
+        if self.is_reversed {
+            (&edge.to_count, &edge.from_count)
+        } else {
+            (&edge.from_count, &edge.to_count)
+        }
+    }
+}
+
+/// One place on a node's side, and the links that share it.
+struct Slot {
+    links: Vec<usize>,
+    /// Cells to the next place on the same side, top to bottom.
+    step: i32,
+}
+
+/// The places each node's links leave from and arrive at.
+struct Sides {
+    out: Vec<Vec<Slot>>,
+    into: Vec<Vec<Slot>>,
+}
+
+impl Sides {
+    fn new(spec: &Spec, links: &[Link]) -> Self {
+        let count = spec.nodes.len();
+        // Links that look alike where they leave a node share the way out.
+        type Leaving<'a> = (bool, bool, &'a Option<String>, Stroke);
+        let mut leaving: Vec<Vec<(Leaving, Vec<usize>)>> = vec![Vec::new(); count];
+        for (at, link) in links.iter().enumerate() {
+            let edge = &spec.edges[link.edge];
+            let key = (link.is_reversed, link.heads(edge).0, link.counts(edge).0, edge.stroke);
+            match leaving[link.from].iter_mut().find(|(other, _)| *other == key) {
+                Some((_, members)) => members.push(at),
+                None => leaving[link.from].push((key, vec![at])),
+            }
+        }
+        // A link arrives alone if nothing shared its way out.
+        let mut is_alone = vec![false; links.len()];
+        for (_, members) in leaving.iter().flatten() {
+            for &at in members {
+                is_alone[at] = members.len() == 1;
+            }
+        }
+
+        type Arriving = (bool, bool, Stroke);
+        let mut arriving: Vec<Vec<(Option<Arriving>, Vec<usize>)>> = vec![Vec::new(); count];
+        for (at, link) in links.iter().enumerate() {
+            let edge = &spec.edges[link.edge];
+            let is_plain = edge.label.is_none() && link.counts(edge).1.is_none();
+            // Without a key the link has the place to itself.
+            let key = (is_plain && is_alone[at])
+                .then_some((link.is_reversed, link.heads(edge).1, edge.stroke));
+            let shared = arriving[link.to]
+                .iter_mut()
+                .find(|(other, _)| key.is_some() && *other == key);
+            match shared {
+                Some((_, members)) => members.push(at),
+                None => arriving[link.to].push((key, vec![at])),
+            }
+        }
+
+        let slot = |members: Vec<usize>, count: i32, label: i32| Slot {
+            links: members,
+            step: (count + 2).max(label),
+        };
+        Sides {
+            out: leaving
+                .into_iter()
+                .map(|side| {
+                    side.into_iter()
+                        .map(|(key, members)| slot(members, count_width(key.2), 0))
+                        .collect()
+                })
+                .collect(),
+            into: arriving
+                .into_iter()
+                .map(|side| {
+                    // Of two labels one is written on each side; with more,
+                    // those between need room of their own.
+                    let is_crowded = side
+                        .iter()
+                        .filter(|(_, members)| links[members[0]].label_width(spec).is_some())
+                        .count()
+                        > 2;
+                    side.into_iter()
+                        .map(|(_, members)| {
+                            let link = &links[members[0]];
+                            let count = count_width(link.counts(&spec.edges[link.edge]).1);
+                            let label = link.label_width(spec).filter(|_| is_crowded);
+                            slot(members, count, label.map_or(0, |w| (w + 3).min(MAX_LABEL_GAP)))
+                        })
+                        .collect()
+                })
+                .collect(),
+        }
+    }
+
+    /// The size a node needs across the flow for a place per slot.
+    fn room(&self, node: usize, is_down: bool) -> i32 {
+        [&self.out[node], &self.into[node]]
+            .into_iter()
+            .map(|side| {
+                let steps: i32 = side.iter().map(|slot| if is_down { slot.step } else { 1 }).sum();
+                steps + 2
+            })
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Whole cells between `low` and `high`, in order and at least `steps` apart,
+/// as near to `wanted` as that allows.
+fn spread(wanted: &[f64], steps: &[i32], low: i32, high: i32) -> Vec<i32> {
+    let apart: Vec<f64> = (0..wanted.len())
+        .map(|i| if i == 0 { 0.0 } else { steps[i - 1] as f64 })
+        .collect();
+    let mut at: Vec<i32> = settle(wanted, &vec![1.0; wanted.len()], &apart)
+        .into_iter()
+        .map(|place| place.round() as i32)
+        .collect();
+    let mut least = low;
+    for (place, step) in at.iter_mut().zip(steps) {
+        *place = (*place).max(least);
+        least = *place + step;
+    }
+    let mut most = high;
+    for i in (0..at.len()).rev() {
+        at[i] = at[i].min(most);
+        if i > 0 {
+            most = at[i] - steps[i - 1];
+        }
+    }
+    at
 }
 
 struct Vertex {
@@ -141,11 +366,18 @@ struct Vertex {
 }
 
 impl Vertex {
-    fn port(&self) -> i32 {
+    fn middle(&self) -> i32 {
         self.across_at + self.across / 2
     }
     fn end(&self) -> i32 {
         self.along_at + self.along
+    }
+    fn rect(&self, is_down: bool) -> Rect {
+        if is_down {
+            Rect { x: self.across_at, y: self.along_at, w: self.across, h: self.along }
+        } else {
+            Rect { x: self.along_at, y: self.across_at, w: self.along, h: self.across }
+        }
     }
 }
 
@@ -237,27 +469,24 @@ pub fn compute(spec: &Spec) -> Layout {
         }
     }
 
-    // Edges between the same two nodes share one chain of vertices.
-    let mut chain_of: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut links: Vec<(usize, usize)> = Vec::new();
-    let mut edge_chain: Vec<Option<usize>> = vec![None; ends.len()];
-    for (edge, pair) in ends.iter().enumerate() {
-        if let Some((from, to)) = *pair {
-            let key = if is_reversed[edge] { (to, from) } else { (from, to) };
-            let chain = *chain_of.entry(key).or_insert_with(|| {
-                links.push(key);
-                links.len() - 1
-            });
-            edge_chain[edge] = Some(chain);
-        }
-    }
+    // Every edge is a link of its own, from the lower rank to the higher.
+    let links: Vec<Link> = ends
+        .iter()
+        .enumerate()
+        .filter_map(|(edge, pair)| {
+            let (from, to) = (*pair)?;
+            let is_reversed = is_reversed[edge];
+            let (from, to) = if is_reversed { (to, from) } else { (from, to) };
+            Some(Link { edge, from, to, is_reversed })
+        })
+        .collect();
 
     // Rank by longest path, then pull each source down next to what it feeds.
     let mut below = vec![Vec::new(); count];
     let mut above = vec![Vec::new(); count];
-    for &(from, to) in &links {
-        below[from].push(to);
-        above[to].push(from);
+    for link in &links {
+        below[link.from].push(link.to);
+        above[link.to].push(link.from);
     }
     let mut waiting: Vec<usize> = above.iter().map(Vec::len).collect();
     let mut ready: VecDeque<usize> = (0..count).filter(|&v| waiting[v] == 0).collect();
@@ -279,16 +508,14 @@ pub fn compute(spec: &Spec) -> Layout {
         }
     }
 
-    let mut vertices: Vec<Vertex> = spec
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(i, node)| {
-            let (w, h) = node_size(node);
+    let sides = Sides::new(spec, &links);
+    let mut vertices: Vec<Vertex> = (0..count)
+        .map(|i| {
+            let (w, h) = node_size(spec, i);
             Vertex {
                 rank: rank[i],
                 is_node: true,
-                across: if is_down { w } else { h },
+                across: if is_down { w } else { h }.max(sides.room(i, is_down)),
                 along: if is_down { h } else { w },
                 center: 0.0,
                 across_at: 0,
@@ -299,7 +526,7 @@ pub fn compute(spec: &Spec) -> Layout {
 
     // A dummy vertex for each rank a link crosses.
     let mut chains: Vec<Vec<usize>> = Vec::new();
-    for &(from, to) in &links {
+    for &Link { from, to, .. } in &links {
         let mut chain = vec![from];
         for between in rank[from] + 1..rank[to] {
             vertices.push(Vertex {
@@ -335,12 +562,21 @@ pub fn compute(spec: &Spec) -> Layout {
 
     // Positions across the flow.
     let gap = if is_down { 3.0 } else { 1.0 };
+    // Top to bottom, a label is written to the right of the way in.
+    let mut label_gap = vec![0i32; vertices.len()];
+    if is_down {
+        for link in &links {
+            let room = link.label_width(spec).map_or(0, |width| width + 4);
+            label_gap[link.to] = label_gap[link.to].max(room.min(MAX_LABEL_GAP));
+        }
+    }
     let separation = |rank: &[usize], vertices: &[Vertex]| -> Vec<f64> {
         (0..rank.len())
             .map(|i| match i {
                 0 => 0.0,
                 _ => {
-                    (vertices[rank[i - 1]].across + vertices[rank[i]].across) as f64 / 2.0 + gap
+                    let boxes = (vertices[rank[i - 1]].across + vertices[rank[i]].across) as f64;
+                    (boxes / 2.0 + gap).max(label_gap[rank[i - 1]] as f64)
                 }
             })
             .collect()
@@ -396,152 +632,327 @@ pub fn compute(spec: &Spec) -> Layout {
         vertex.across_at += margin_across - leftmost;
     }
 
-    // Tracks: links leaving different vertices get different lanes in a gap
-    // where their sideways runs would overlap.
-    let mut track: HashMap<(usize, usize), i32> = HashMap::new();
-    let mut track_count = vec![1i32; rank_count];
-    for (r, rank) in ranks.iter().enumerate() {
-        let mut spans: Vec<(i32, i32, usize)> = rank
+    // Where each link leaves its node and arrives at the other, across the flow.
+    let mut leaves = vec![0i32; links.len()];
+    let mut arrives = vec![0i32; links.len()];
+    let place_slots = |node: &Vertex, slots: &[Slot], toward: &dyn Fn(usize) -> f64, is_near: bool| {
+        let middle = node.middle() as f64;
+        let mut order: Vec<(f64, usize)> = slots
             .iter()
-            .filter_map(|&v| {
-                let ports = down[v].iter().map(|&to| vertices[to].port());
-                let low = ports.clone().min()?.min(vertices[v].port());
-                let high = ports.max()?.max(vertices[v].port());
-                (low != high).then_some((low, high, v))
+            .enumerate()
+            .map(|(i, slot)| {
+                (mean(slot.links.iter().map(|&link| toward(link))).unwrap_or(middle), i)
             })
             .collect();
-        spans.sort();
-        let mut lane_end: Vec<i32> = Vec::new();
-        for (low, high, v) in spans {
-            let lane = lane_end
-                .iter()
-                .position(|&end| end + 1 < low)
-                .unwrap_or_else(|| {
-                    lane_end.push(i32::MIN);
-                    lane_end.len() - 1
-                });
-            lane_end[lane] = high;
-            for &to in &down[v] {
-                track.insert((v, to), lane as i32);
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // A line that is nearly straight is made straight.
+        let wanted: Vec<f64> = order
+            .iter()
+            .map(|&(other, _)| if is_near && (other - middle).abs() <= 2.0 { other } else { middle })
+            .collect();
+        let steps: Vec<i32> =
+            order.iter().map(|&(_, i)| if is_down { slots[i].step } else { 1 }).collect();
+        let (low, high) = (node.across_at + 1, node.across_at + node.across - 2);
+        let mut at = vec![0; slots.len()];
+        for (&(_, i), place) in order.iter().zip(spread(&wanted, &steps, low, high)) {
+            at[i] = place;
+        }
+        at
+    };
+    for (v, slots) in sides.out.iter().enumerate() {
+        let toward = |link: usize| vertices[chains[link][1]].middle() as f64;
+        for (slot, at) in slots.iter().zip(place_slots(&vertices[v], slots, &toward, false)) {
+            for &link in &slot.links {
+                leaves[link] = at;
             }
         }
-        track_count[r] = (lane_end.len() as i32).max(1);
     }
-
-    // Room for a label on the last stretch of an edge, left to right only:
-    // top to bottom, a label sits beside or over its run.
-    let mut label_room = vec![0i32; rank_count];
-    if !is_down {
-        for (edge, chain) in edge_chain.iter().enumerate() {
-            let (Some(chain), Some(label)) = (chain, &spec.edges[edge].label) else {
-                continue;
-            };
-            let chain = &chains[*chain];
-            let gap_rank = vertices[chain[chain.len() - 2]].rank;
-            let room = clip(label, MAX_LABEL).width() as i32 + 2;
-            label_room[gap_rank] = label_room[gap_rank].max(room);
-        }
-    }
-
-    // Positions along the flow.
-    let mut gap_start = vec![0i32; rank_count];
-    let mut at = 1;
-    for (r, rank) in ranks.iter().enumerate() {
-        let thickness = rank.iter().map(|&v| vertices[v].along).max().unwrap_or(1);
-        for &v in rank {
-            let vertex = &mut vertices[v];
-            if vertex.is_node {
-                vertex.along_at = at + (thickness - vertex.along) / 2;
-            } else {
-                vertex.along_at = at;
-                vertex.along = thickness;
-            }
-        }
-        at += thickness;
-        gap_start[r] = at;
-        at += track_count[r] + 2 + label_room[r];
-    }
-
-    let to_cell = |across: i32, along: i32| if is_down { (across, along) } else { (along, across) };
-    let to_point = |across: f32, along: f32| if is_down { (across, along) } else { (along, across) };
-
-    let mut routes = Vec::new();
-    for (edge, chain) in edge_chain.iter().enumerate() {
-        let Some(chain) = chain else { continue };
-        let chain = &chains[*chain];
-        let mut corners = Vec::new();
-        let mut curves = Vec::new();
-        for pair in chain.windows(2) {
-            let (from, to) = (&vertices[pair[0]], &vertices[pair[1]]);
-            let lane = gap_start[from.rank] + 1 + track.get(&(pair[0], pair[1])).copied().unwrap_or(0);
-            corners.push(to_cell(from.port(), from.end()));
-            corners.push(to_cell(from.port(), lane));
-            corners.push(to_cell(to.port(), lane));
-            corners.push(to_cell(to.port(), to.along_at - 1));
-            let start = to_point(from.port() as f32 + 0.5, from.end() as f32);
-            let end = to_point(to.port() as f32 + 0.5, to.along_at as f32);
-            curves.push((
-                Port { x: start.0, y: start.1, is_node: from.is_node },
-                Port { x: end.0, y: end.1, is_node: to.is_node },
-            ));
-        }
-
-        let arrow = if is_reversed[edge] {
-            (corners[0], if is_down { Heading::Up } else { Heading::Left })
-        } else {
-            (
-                corners[corners.len() - 1],
-                if is_down { Heading::Down } else { Heading::Right },
-            )
+    for (v, slots) in sides.into.iter().enumerate() {
+        let toward = |link: usize| {
+            let before = chains[link][chains[link].len() - 2];
+            if vertices[before].is_node { leaves[link] } else { vertices[before].middle() }.into()
         };
-
-        let label_at = spec.edges[edge].label.as_ref().map(|label| {
-            let width = clip(label, MAX_LABEL).width() as i32;
-            let from = &vertices[chain[chain.len() - 2]];
-            let to = &vertices[chain[chain.len() - 1]];
-            if is_down {
-                let lane = corners[corners.len() - 2].1;
-                let run = (from.port() - to.port()).abs() - 1;
-                if run >= width + 2 {
-                    ((from.port() + to.port()) / 2 - width / 2, lane)
-                } else {
-                    (to.port() + 2, to.along_at - 2)
-                }
-            } else {
-                (to.along_at - 2 - width, to.port())
+        for (slot, at) in slots.iter().zip(place_slots(&vertices[v], slots, &toward, true)) {
+            for &link in &slot.links {
+                arrives[link] = at;
             }
-        });
-
-        routes.push(Route { edge, corners, curves, arrow, label_at });
+        }
     }
 
-    let nodes: Vec<Rect> = vertices[..count]
+    // The links that cross each gap, as (link, column at the start, at the end).
+    let mut crossing: Vec<Vec<(usize, i32, i32)>> = vec![Vec::new(); rank_count];
+    for (link, chain) in chains.iter().enumerate() {
+        for (n, pair) in chain.windows(2).enumerate() {
+            let start = if n == 0 { leaves[link] } else { vertices[pair[0]].middle() };
+            let end =
+                if n + 2 == chain.len() { arrives[link] } else { vertices[pair[1]].middle() };
+            crossing[vertices[pair[0]].rank].push((link, start, end));
+        }
+    }
+    let gaps: Vec<tracks::Gap> = crossing
         .iter()
-        .map(|v| {
-            let (x, y) = to_cell(v.across_at, v.along_at);
-            let (w, h) = to_cell(v.across, v.along);
-            Rect { x, y, w, h }
+        .map(|crossing| {
+            // Two links on one column at the same end are one line there.
+            let mut nets: BTreeMap<i32, Net> = BTreeMap::new();
+            for &(_, start, end) in crossing {
+                let net = nets.entry(start).or_default();
+                net.starts.insert(start);
+                net.ends.insert(end);
+            }
+            let mut joined: Vec<Net> = Vec::new();
+            for net in nets.into_values() {
+                match joined.iter_mut().find(|other| !other.ends.is_disjoint(&net.ends)) {
+                    Some(other) => {
+                        other.starts.extend(net.starts);
+                        other.ends.extend(net.ends);
+                    }
+                    None => joined.push(net),
+                }
+            }
+            tracks::assign(joined)
         })
         .collect();
+
+    // Left to right, the counts and the label are written on the line itself.
+    let mut start_room = vec![0i32; rank_count];
+    let mut end_room = vec![0i32; rank_count];
+    if !is_down {
+        for link in &links {
+            let edge = &spec.edges[link.edge];
+            let (start, end) = link.counts(edge);
+            let last = rank[link.to] - 1;
+            start_room[rank[link.from]] = start_room[rank[link.from]].max(count_width(start));
+            let label = link.label_width(spec).map_or(0, |width| width + 2);
+            end_room[last] = end_room[last].max(label + count_width(end));
+        }
+    }
+
+    // Lines are laid with as few rows as they need, and a gap grows by a row
+    // while a label in it has no place.
+    let mut routes = Vec::new();
+    for attempt in 0..=LABEL_ATTEMPTS {
+        let mut gap_start = vec![0i32; rank_count];
+        let mut at = 1;
+        for (r, rank) in ranks.iter().enumerate() {
+            let thickness = rank.iter().map(|&v| vertices[v].along).max().unwrap_or(1);
+            for &v in rank {
+                let vertex = &mut vertices[v];
+                if vertex.is_node {
+                    vertex.along_at = at + (thickness - vertex.along) / 2;
+                } else {
+                    vertex.along_at = at;
+                    vertex.along = thickness;
+                }
+            }
+            at += thickness;
+            gap_start[r] = at + 1 + start_room[r];
+            at += gaps[r].tracks.max(1) + 2 + start_room[r] + end_room[r];
+        }
+
+        routes = links
+            .iter()
+            .zip(&chains)
+            .enumerate()
+            .map(|(at, (link, chain))| {
+                let columns = (leaves[at], arrives[at]);
+                route(spec, link, chain, columns, &vertices, &gaps, &gap_start, is_down)
+            })
+            .collect();
+        let boxes: Vec<Rect> = vertices[..count].iter().map(|v| v.rect(is_down)).collect();
+        let homeless = place_labels(spec, &boxes, &mut routes, attempt == LABEL_ATTEMPTS);
+        if homeless.is_empty() {
+            break;
+        }
+        let crowded: HashSet<usize> =
+            homeless.into_iter().map(|at| rank[links[at].to] - 1).collect();
+        for gap in crowded {
+            end_room[gap] += 1;
+        }
+    }
+
+    let nodes: Vec<Rect> = vertices[..count].iter().map(|v| v.rect(is_down)).collect();
     let across_end = vertices.iter().map(|v| v.across_at + v.across).max().unwrap_or(0);
     let along_end = vertices.iter().map(Vertex::end).max().unwrap_or(0);
-    let label_end = routes
-        .iter()
-        .filter_map(|route| {
-            let label = spec.edges[route.edge].label.as_ref()?;
-            Some(route.label_at?.0 + clip(label, MAX_LABEL).width() as i32)
-        })
-        .max()
-        .unwrap_or(0);
-    let (width, height) = to_cell(across_end + margin_across, along_end + 1);
-
-    Layout {
-        direction: spec.direction,
-        width: width.max(label_end + 1),
-        height,
-        nodes,
-        routes,
+    let (mut width, height) = if is_down {
+        (across_end + margin_across, along_end + 1)
+    } else {
+        (along_end + 1, across_end + margin_across)
+    };
+    for route in &routes {
+        for (at, _) in route.cells() {
+            width = width.max(at.0 + 2);
+        }
+        for (at, count) in &route.counts {
+            width = width.max(at.0 + count.width() as i32 + 1);
+        }
+        if let (Some(at), Some(label)) = (route.label_at, &spec.edges[route.edge].label) {
+            width = width.max(at.0 + clip(label, MAX_LABEL).width() as i32 + 1);
+        }
     }
+
+    Layout { direction: spec.direction, width, height, nodes, routes }
+}
+
+const LABEL_ATTEMPTS: usize = 4;
+
+/// The path of one link through the gaps it crosses.
+#[allow(clippy::too_many_arguments)]
+fn route(
+    spec: &Spec,
+    link: &Link,
+    chain: &[usize],
+    (leaves, arrives): (i32, i32),
+    vertices: &[Vertex],
+    gaps: &[tracks::Gap],
+    gap_start: &[i32],
+    is_down: bool,
+) -> Route {
+    let to_cell = |across: i32, along: i32| if is_down { (across, along) } else { (along, across) };
+    let to_point = |across: f32, along: f32| if is_down { (across, along) } else { (along, across) };
+    let mut corners = Vec::new();
+    let mut curves = Vec::new();
+    for (n, pair) in chain.windows(2).enumerate() {
+        let (from, to) = (&vertices[pair[0]], &vertices[pair[1]]);
+        let start = if n == 0 { leaves } else { from.middle() };
+        let end = if n + 2 == chain.len() { arrives } else { to.middle() };
+        corners.push(to_cell(start, from.end()));
+        let mut column = start;
+        for (track, next) in gaps[from.rank].path(start, end) {
+            let along = gap_start[from.rank] + track;
+            corners.push(to_cell(column, along));
+            corners.push(to_cell(next, along));
+            column = next;
+        }
+        corners.push(to_cell(end, to.along_at - 1));
+        let first = to_point(start as f32 + 0.5, from.end() as f32);
+        let last = to_point(end as f32 + 0.5, to.along_at as f32);
+        curves.push((
+            Port { x: first.0, y: first.1, is_node: from.is_node },
+            Port { x: last.0, y: last.1, is_node: to.is_node },
+        ));
+    }
+
+    let edge = &spec.edges[link.edge];
+    let (first, last) = (corners[0], corners[corners.len() - 1]);
+    let (at_start, at_end) = link.heads(edge);
+    let mut arrows = Vec::new();
+    if at_start {
+        arrows.push((first, if is_down { Heading::Up } else { Heading::Left }));
+    }
+    if at_end {
+        arrows.push((last, if is_down { Heading::Down } else { Heading::Right }));
+    }
+    let mut counts = Vec::new();
+    let (start, end) = link.counts(edge);
+    if let Some(count) = start {
+        let at = if is_down || at_start { (first.0 + 1, first.1) } else { first };
+        counts.push((at, clip(count, MAX_COUNT)));
+    }
+    if let Some(count) = end {
+        let count = clip(count, MAX_COUNT);
+        let at = if is_down {
+            (last.0 + 1, last.1)
+        } else {
+            (last.0 + 1 - count.width() as i32 - at_end as i32, last.1)
+        };
+        counts.push((at, count));
+    }
+    Route { edge: link.edge, corners, curves, arrows, counts, label_at: None }
+}
+
+/// Finds each label a place where it can only be read as its own edge's: on or
+/// beside a stretch of line no other edge uses. Returns the routes whose label
+/// has none; with `is_last` such a label is written over other lines instead.
+fn place_labels(spec: &Spec, boxes: &[Rect], routes: &mut [Route], is_last: bool) -> Vec<usize> {
+    type Cell = (i32, i32);
+    let paths: Vec<Vec<(Cell, u8)>> = routes.iter().map(Route::cells).collect();
+    let mut users: HashMap<Cell, usize> = HashMap::new();
+    for &(cell, _) in paths.iter().flatten() {
+        *users.entry(cell).or_default() += 1;
+    }
+    let mut written: HashSet<Cell> = HashSet::new();
+    for route in routes.iter() {
+        written.extend(route.arrows.iter().map(|&(cell, _)| cell));
+        for ((x, y), count) in &route.counts {
+            written.extend((0..count.width() as i32).map(|n| (x + n, *y)));
+        }
+    }
+    let is_boxed = |(x, y): Cell| {
+        boxes.iter().any(|b| x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h)
+    };
+
+    let mut homeless = Vec::new();
+    for (at, route) in routes.iter_mut().enumerate() {
+        let Some(label) = &spec.edges[route.edge].label else { continue };
+        let width = clip(label, MAX_LABEL).width() as i32;
+        let is_clear = |x: i32, y: i32| {
+            x >= 0
+                && !users.contains_key(&(x, y))
+                && !written.contains(&(x, y))
+                && !is_boxed((x, y))
+        };
+        // The cells of this edge alone, from its far end back.
+        let own = |cell: Cell, joins: u8, wanted: u8| {
+            joins == wanted && users[&cell] == 1 && !written.contains(&cell)
+        };
+        let upright: Vec<Cell> = paths[at]
+            .iter()
+            .rev()
+            .filter(|&&(cell, joins)| own(cell, joins, UP | DOWN))
+            .map(|&(cell, _)| cell)
+            .collect();
+        let level: HashSet<Cell> = paths[at]
+            .iter()
+            .filter(|&&(cell, joins)| own(cell, joins, LEFT | RIGHT))
+            .map(|&(cell, _)| cell)
+            .collect();
+
+        let on_line = paths[at].iter().rev().find_map(|&((x, y), _)| {
+            let is_start = level.contains(&(x, y)) && !level.contains(&(x - 1, y));
+            let length = (x..).take_while(|&x| level.contains(&(x, y))).count() as i32;
+            (is_start && length >= width + 2).then(|| (x + (length - width) / 2, y))
+        });
+        let beside = || {
+            upright.iter().find_map(|&(x, y)| {
+                if (x + 1..=x + 2 + width).all(|x| is_clear(x, y)) {
+                    Some((x + 2, y))
+                } else if (x - 2 - width..x).all(|x| is_clear(x, y)) {
+                    Some((x - 1 - width, y))
+                } else {
+                    None
+                }
+            })
+        };
+        let across = || {
+            upright.iter().find_map(|&(x, y)| {
+                let left = x - width / 2;
+                let has_ends = upright.contains(&(x, y - 1)) && upright.contains(&(x, y + 1));
+                (has_ends && (left - 1..=left + width).all(|c| c == x || is_clear(c, y)))
+                    .then_some((left, y))
+            })
+        };
+        let mut place = on_line.or_else(beside).or_else(across);
+        if place.is_none() && is_last {
+            let is_free = |x: i32, y: i32| {
+                x >= 0 && (x..x + width).all(|x| !written.contains(&(x, y)) && !is_boxed((x, y)))
+            };
+            place = paths[at].iter().rev().find_map(|&((x, y), _)| {
+                [x + 2, x - 1 - width, x - width / 2]
+                    .into_iter()
+                    .find(|&x| is_free(x, y))
+                    .map(|x| (x, y))
+            });
+        }
+        match place {
+            Some((x, y)) => written.extend((x..x + width).map(|x| (x, y))),
+            None => homeless.push(at),
+        }
+        route.label_at = place;
+    }
+    if is_last {
+        homeless.clear();
+    }
+    homeless
 }
 
 /// Orders each rank to cross as few links as the sweeps can find.
@@ -676,7 +1087,7 @@ mod tests {
         let layout = compute(&spec);
         // The self edge has no route; the edge closing the cycle points back up.
         assert_eq!(layout.routes.len(), 3);
-        assert_eq!(layout.routes[2].arrow.1, Heading::Up);
+        assert_eq!(layout.routes[2].arrows[0].1, Heading::Up);
     }
 
     #[test]
@@ -691,5 +1102,140 @@ mod tests {
         assert_eq!(neighbor(&layout, 1, Heading::Up), Some(0));
         assert_eq!(neighbor(&layout, 0, Heading::Up), None);
         assert!(neighbor(&layout, 0, Heading::Down).is_some());
+    }
+
+    /// Diagrams no one chose, the same on every run.
+    fn random_specs(count: usize) -> Vec<Spec> {
+        let mut state = 7u64;
+        let mut pick = move |below: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below
+        };
+        (0..count)
+            .map(|n| {
+                let nodes = 2 + pick(9);
+                let mut spec = Spec {
+                    direction: if n % 2 == 0 { Direction::TopBottom } else { Direction::LeftRight },
+                    ..Spec::default()
+                };
+                for i in 0..nodes {
+                    spec.nodes.push(Node {
+                        id: format!("n{i}"),
+                        label: Some("x".repeat(1 + pick(14))),
+                        rows: vec!["id uuid".to_string(); pick(3)],
+                        ..Node::default()
+                    });
+                }
+                for _ in 0..pick(nodes * 2) {
+                    let count = |n: usize| ["1", "0..1", "0..*"].get(n).map(|c| c.to_string());
+                    spec.edges.push(Edge {
+                        from: format!("n{}", pick(nodes)),
+                        to: format!("n{}", pick(nodes)),
+                        label: (pick(3) == 0).then(|| "y".repeat(1 + pick(9))),
+                        from_count: count(pick(9)),
+                        to_count: count(pick(9)),
+                        arrow: [None, Some(Arrow::Both), Some(Arrow::None)][pick(3)],
+                        stroke: [Stroke::Solid, Stroke::Dotted, Stroke::Thick][pick(3)],
+                    });
+                }
+                spec
+            })
+            .collect()
+    }
+
+    /// The groups of edges whose lines meet, by index into the routes.
+    fn joined(layout: &Layout) -> Vec<Vec<usize>> {
+        let mut at: HashMap<(i32, i32), Vec<(usize, u8)>> = HashMap::new();
+        for (i, route) in layout.routes.iter().enumerate() {
+            for (cell, joins) in route.cells() {
+                at.entry(cell).or_default().push((i, joins));
+            }
+        }
+        let mut group: Vec<usize> = (0..layout.routes.len()).collect();
+        for users in at.values() {
+            for &(a, a_joins) in users {
+                for &(b, b_joins) in users {
+                    let both = [a_joins, b_joins];
+                    let is_crossing = both == [UP | DOWN, LEFT | RIGHT] || both == [LEFT | RIGHT, UP | DOWN];
+                    if !is_crossing && group[a] != group[b] {
+                        let (old, new) = (group[a], group[b]);
+                        group.iter_mut().filter(|g| **g == old).for_each(|g| *g = new);
+                    }
+                }
+            }
+        }
+        (0..group.len())
+            .map(|g| (0..group.len()).filter(|&i| group[i] == g).collect::<Vec<_>>())
+            .filter(|members| !members.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn lines_meet_only_where_every_edge_has_the_same_end() {
+        for (n, spec) in random_specs(2000).iter().enumerate() {
+            let layout = compute(spec);
+            for group in joined(&layout) {
+                let edges: Vec<&Edge> =
+                    group.iter().map(|&i| &spec.edges[layout.routes[i].edge]).collect();
+                assert!(
+                    edges.iter().all(|edge| edge.from == edges[0].from)
+                        || edges.iter().all(|edge| edge.to == edges[0].to),
+                    "diagram {n}: {edges:?} read as one"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_sources_of_one_node_do_not_seem_to_share_their_other_targets() {
+        let spec = spec(
+            r#"{"nodes":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}],
+                "edges":[{"from":"a","to":"c"},{"from":"b","to":"d"},{"from":"b","to":"c"}]}"#,
+        );
+        assert_eq!(joined(&compute(&spec)).len(), 2);
+    }
+
+    #[test]
+    fn lines_and_words_stay_out_of_the_boxes_and_inside_the_drawing() {
+        for (n, spec) in random_specs(2000).iter().enumerate() {
+            let layout = compute(spec);
+            let check = |(x, y): (i32, i32)| {
+                assert!(x >= 0 && y >= 0 && x < layout.width && y < layout.height, "diagram {n}");
+                let is_boxed = layout
+                    .nodes
+                    .iter()
+                    .any(|b| x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h);
+                assert!(!is_boxed, "diagram {n}: ({x}, {y}) is in a box");
+            };
+            for route in &layout.routes {
+                route.cells().into_iter().for_each(|(cell, _)| check(cell));
+                let label = spec.edges[route.edge].label.as_deref().unwrap_or("");
+                let words = route.counts.iter().map(|(at, text)| (*at, text.as_str()));
+                for ((x, y), text) in words.chain(route.label_at.map(|at| (at, label))) {
+                    (0..text.len() as i32).for_each(|i| check((x + i, y)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_label_and_count_is_legible() {
+        for (n, spec) in random_specs(2000).iter().enumerate() {
+            let layout = compute(spec);
+            let mut written = HashSet::new();
+            // Edges that leave together share the count where they do.
+            let mut seen = HashSet::new();
+            for route in &layout.routes {
+                let label = spec.edges[route.edge].label.as_deref().unwrap_or("");
+                assert_eq!(route.label_at.is_some(), !label.is_empty(), "diagram {n}");
+                let counts = route.counts.iter().filter(|count| seen.insert(*count));
+                let words = counts.map(|(at, text)| (*at, text.as_str()));
+                for ((x, y), text) in words.chain(route.label_at.map(|at| (at, label))) {
+                    for i in 0..text.len() as i32 {
+                        assert!(written.insert((x + i, y)), "diagram {n}: words overlap");
+                    }
+                }
+            }
+        }
     }
 }
