@@ -25,14 +25,24 @@ struct Card {
     node: usize,
     /// What stands under its words: a ticket, and who has it.
     note: String,
+    /// What is given with it, such as its `priority`.
+    given: Vec<(String, String)>,
+}
+
+impl Card {
+    fn given(&self, name: &str) -> Option<&str> {
+        let found = self.given.iter().rev().find(|(other, value)| other == name && !value.is_empty());
+        found.map(|(_, value)| value.as_str())
+    }
 }
 
 #[derive(Default)]
 pub struct Reader {
     chart: Kanban,
     nodes: Vec<Node>,
-    /// The blanks before a column.
+    /// The blanks before a column, and before the last item.
     level: Option<usize>,
+    last: usize,
     /// An item that goes on in the next line, and the blanks before it.
     open: Option<(usize, String)>,
 }
@@ -50,40 +60,37 @@ impl Reader {
             Some((text, inside)) => (text.trim(), fields(inside).context("a `@{` is not closed")?.0),
             None => (text, Vec::new()),
         };
-        let given = |name: &str| {
-            let found = given.iter().rev().find(|(other, _)| other == name);
-            found.map(|(_, value)| value.clone()).filter(|value| !value.is_empty())
-        };
-        let (id, label) = shape(text);
-        let label = given("label").unwrap_or_else(|| words(label));
-        let id = unique(&self.nodes, if id.is_empty() { label.clone() } else { id.to_string() });
-        let node = self.nodes.len();
         let level = *self.level.get_or_insert(blanks);
         if blanks < level {
             bail!("\"{text}\" is further left than the first column");
         }
-        if blanks == level {
-            self.nodes.push(Node { id, label: Some(label), kind: Some("column".into()), ..Node::default() });
-            self.chart.columns.push(Column { node, cards: Vec::new() });
-            return Ok(());
+        // A line such as `ticket: 7` below a card is a card of its own to
+        // Mermaid, and yet nobody who writes one means that.
+        let card = self.chart.columns.last_mut().and_then(|column| column.cards.last_mut());
+        if let (Some(card), Some((name, value))) = (card, text.split_once(':')) {
+            if blanks > self.last && GIVEN.contains(&name.trim()) {
+                card.given.push((name.trim().to_string(), words(value)));
+                return Ok(());
+            }
         }
-        let column = self.chart.columns.last_mut().context("a card comes before any column")?;
-        let (ticket, person) = (given("ticket"), given("assigned"));
-        let mut detail = vec![format!("in {}", self.nodes[column.node].label())];
-        detail.extend(ticket.iter().map(|ticket| format!("ticket {ticket}")));
-        detail.extend(person.iter().map(|person| format!("assigned to {person}")));
-        let note = ticket.into_iter().chain(person).collect::<Vec<_>>().join(" · ");
-        column.cards.push(Card { node, note });
-        self.nodes.push(Node {
-            id,
-            label: Some(label),
-            kind: given("priority").map(|priority| format!("{} priority", priority.to_lowercase())),
-            detail: Some(detail.join("\n")),
-            ..Node::default()
-        });
+        self.last = blanks;
+        let (id, label) = shape(text);
+        let label = words(label);
+        let id = unique(&self.nodes, if id.is_empty() { label.clone() } else { id.to_string() });
+        let node = self.nodes.len();
+        self.nodes.push(Node { id, label: Some(label), ..Node::default() });
+        if blanks == level {
+            self.chart.columns.push(Column { node, cards: Vec::new() });
+        } else {
+            let column = self.chart.columns.last_mut().context("a card comes before any column")?;
+            column.cards.push(Card { node, note: String::new(), given });
+        }
         Ok(())
     }
 }
+
+/// What a card may be given in lines of its own.
+const GIVEN: [&str; 4] = ["id", "ticket", "assigned", "priority"];
 
 /// Whether an item goes on in the next line: in quotes, or in its `@{ }`.
 fn is_open(text: &str) -> bool {
@@ -116,10 +123,31 @@ impl super::Reader for Reader {
         if let Some((_, text)) = self.open {
             bail!("\"{text}\" is not closed");
         }
-        for column in &self.chart.columns {
+        for column in &mut self.chart.columns {
             let count = column.cards.len();
             let cards = if count == 1 { "card" } else { "cards" };
-            self.nodes[column.node].detail = Some(format!("{count} {cards}"));
+            let head = &mut self.nodes[column.node];
+            head.kind = Some("column".to_string());
+            head.detail = Some(format!("{count} {cards}"));
+            let place = format!("in {}", head.label());
+            for card in &mut column.cards {
+                let (ticket, person) = (card.given("ticket"), card.given("assigned"));
+                let mut detail = vec![place.clone()];
+                detail.extend(ticket.map(|ticket| format!("ticket {ticket}")));
+                detail.extend(person.map(|person| format!("assigned to {person}")));
+                let note = ticket.into_iter().chain(person).collect::<Vec<_>>().join(" · ");
+                if let Some(id) = card.given("id") {
+                    let id = unique(&self.nodes, id.to_string());
+                    self.nodes[card.node].id = id;
+                }
+                let node = &mut self.nodes[card.node];
+                node.detail = Some(detail.join("\n"));
+                node.kind = card.given("priority").map(|priority| format!("{} priority", priority.to_lowercase()));
+                if let Some(label) = card.given("label") {
+                    node.label = Some(label.to_string());
+                }
+                card.note = note;
+            }
         }
         spec.nodes = self.nodes;
         spec.chart = Some(Chart::Kanban(self.chart));
@@ -222,6 +250,15 @@ mod tests {
         let spec = read("kanban\n  a\n    b[Say it's done]@{\n      ticket: 7\n      assigned: \"Ann\"\n    }\n    c");
         assert_eq!(spec.nodes[1].detail.as_deref(), Some("in a\nticket 7\nassigned to Ann"));
         assert_eq!(spec.nodes[2].label(), "c");
+    }
+
+    #[test]
+    fn what_is_given_below_a_card_is_the_cards() {
+        let spec = read("kanban\n  a\n    b[Fix it]\n      id: b1\n      ticket: 7\n      priority: High\n    ticket: 8");
+        let ids: Vec<&str> = spec.nodes.iter().map(|node| node.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b1", "ticket: 8"]);
+        assert_eq!(spec.nodes[1].kind.as_deref(), Some("high priority"));
+        assert_eq!(spec.nodes[1].detail.as_deref(), Some("in a\nticket 7"));
     }
 
     #[test]

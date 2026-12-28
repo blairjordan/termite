@@ -126,7 +126,8 @@ What is too small for a tile is named below the map, and has more room there.
 - What a C4 element is for is shown in the panel, and so is what a relation is
   made with. `Rel_Up` and its like are drawn as `Rel`.
 - A card on a board has the colour of its `priority`. Its `ticket` and who it is
-  `assigned` to are under its words.
+  `assigned` to are under its words. These go in `@{ }` as Mermaid has it, or in
+  lines of their own further in than the card.
 
 A `direction` inside a subgraph is not used, and neither are colours from
 `style` and `classDef`. A Gantt chart has no line for today.
