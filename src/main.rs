@@ -62,7 +62,7 @@ enum Command {
         /// The rows to fit in, where a drawing that is short enough exists.
         #[arg(long)]
         height: Option<usize>,
-        /// Print `{ form, lines }`, each line a list of `{ text, color, bold }`.
+        /// Print `{ form, title, lines }`, each line a list of `{ text, color, bold }`.
         #[arg(long)]
         json: bool,
     },
@@ -137,7 +137,7 @@ fn main() -> Result<()> {
                 height.unwrap_or(usize::MAX),
             );
             let text = if json {
-                serde_json::json!({ "form": drawing.form, "lines": drawing.lines }).to_string()
+                serde_json::json!({ "form": drawing.form, "title": spec.title, "lines": drawing.lines }).to_string()
             } else {
                 let lines = drawing.lines.iter();
                 let lines = lines.map(|line| line.iter().map(|run| run.text.as_str()).collect::<String>());
