@@ -1126,7 +1126,7 @@ fn place_across(
             if i > 0 {
                 let before = items[i - 1];
                 let mut by = size(vertices, before) + space(before, item);
-                if let (Item::Vertex(v), Item::Open(_) | Item::Close(_)) = (before, item) {
+                if let Item::Vertex(v) = before {
                     by = by.max(count_end[v]);
                 }
                 rules.add(place_of(before), place_of(item), by);
@@ -1832,6 +1832,18 @@ mod tests {
         assert_eq!(into.arrows[0].0 .1, frame.y - 1);
         let out = layout.routes.iter().find(|route| spec.edges[route.edge].from == "two").unwrap();
         assert_eq!(out.corners[0].1, frame.y + frame.h);
+    }
+
+    #[test]
+    fn a_count_beside_a_short_box_stays_out_of_the_tall_one_next_to_it() {
+        let spec = Spec::parse(
+            r#"{"nodes":[{"id":"a"},{"id":"tall","rows":["1","2","3","4","5","6"]},{"id":"b"},{"id":"c"}],
+                "edges":[{"from":"a","to":"b","from_count":"0..1234"},{"from":"tall","to":"c"}]}"#,
+        )
+        .unwrap();
+        let layout = compute_in(&spec, Room { is_tight: true, ..Room::default() });
+        let ((x, _), count) = &layout.routes[0].counts[0];
+        assert!(x + count.len() as i32 <= layout.nodes[1].x);
     }
 
     #[test]
