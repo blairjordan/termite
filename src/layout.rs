@@ -146,6 +146,9 @@ pub struct Room {
     /// Top to bottom, a rank wider than this is broken over several, and
     /// groups stand under each other instead of side by side.
     pub width: Option<i32>,
+    /// The columns a group is made wide enough for of its title, where the
+    /// title may be cut.
+    pub title: Option<i32>,
 }
 
 /// `text` cut to `max` columns, an ellipsis marking the cut.
@@ -186,6 +189,7 @@ pub fn kind_of(node: &Node) -> Option<String> {
     node.kind
         .as_deref()
         .filter(|kind| !kind.is_empty())
+        .filter(|kind| node.kind_width.is_none_or(|width| kind.width() <= width))
         .map(|kind| clip(kind, 16))
 }
 
@@ -744,8 +748,13 @@ pub fn compute_in(spec: &Spec, room: Room) -> Layout {
             label_gap[link.to] = label_gap[link.to].max(room.min(MAX_LABEL_GAP));
         }
     }
+    // The columns each group has at least for its title.
+    let titles: Vec<i32> = (0..tree.len())
+        .map(|group| title_of(spec, group).width() as i32)
+        .map(|width| room.title.map_or(width, |most| width.min(most)))
+        .collect();
     let borders =
-        place_across(spec, &links, &tree, &ranks, &up, &down, &label_gap, &mut vertices, (is_down, gap));
+        place_across(spec, &links, &tree, &ranks, &up, &down, &label_gap, &mut vertices, &titles, (is_down, gap));
     let margin_across = 2;
 
     // Where each link leaves its node and arrives at the other, across the flow.
@@ -861,7 +870,7 @@ pub fn compute_in(spec: &Spec, room: Room) -> Layout {
             let own: i32 = (first..=last)
                 .map(|r| ranks[r].iter().map(|&v| vertices[v].along).max().unwrap_or(1))
                 .sum();
-            let short = title_width(spec, group) + 4 - own - 3 * (last - first) as i32 - 4;
+            let short = titles[group] + 4 - own - 3 * (last - first) as i32 - 4;
             start_room[last] = start_room[last].max(short);
         }
     }
@@ -927,7 +936,8 @@ pub fn compute_in(spec: &Spec, room: Room) -> Layout {
                 } else {
                     Rect { x: start, y: low, w: along, h: across }
                 };
-                Frame { rect, title: title_of(spec, group), title_at: (rect.x + 2, rect.y) }
+                let title = clip(&title_of(spec, group), (rect.w - 4).max(1) as usize);
+                Frame { rect, title, title_at: (rect.x + 2, rect.y) }
             })
             .collect();
 
@@ -1000,10 +1010,6 @@ fn title_of(spec: &Spec, group: usize) -> String {
     clip(spec.groups[group].label(), MAX_LABEL)
 }
 
-fn title_width(spec: &Spec, group: usize) -> i32 {
-    title_of(spec, group).width() as i32
-}
-
 /// Gives every vertex its place across the flow, and returns the places of
 /// each group's two borders.
 #[allow(clippy::too_many_arguments)]
@@ -1016,6 +1022,7 @@ fn place_across(
     down: &[Vec<usize>],
     label_gap: &[i32],
     vertices: &mut [Vertex],
+    titles: &[i32],
     (is_down, gap): (bool, i32),
 ) -> Vec<(i32, i32)> {
     let count = vertices.len();
@@ -1123,8 +1130,8 @@ fn place_across(
         }
     }
     if is_down {
-        for group in 0..tree.len() {
-            rules.add(open(group), close(group), title_width(spec, group) + 5);
+        for (group, title) in titles.iter().enumerate() {
+            rules.add(open(group), close(group), title + 5);
         }
         // The label of a line that stays in a group is written in it.
         for link in links {
@@ -1664,8 +1671,8 @@ mod tests {
         random_specs(2000).into_iter().enumerate().map(|(n, spec)| {
             let room = [
                 Room::default(),
-                Room { is_tight: true, width: None },
-                Room { is_tight: true, width: Some(40) },
+                Room { is_tight: true, ..Room::default() },
+                Room { is_tight: true, width: Some(40), title: Some(8) },
             ][n / 4 % 3];
             let layout = compute_in(&spec, room);
             (n, spec, layout)

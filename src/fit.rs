@@ -1,7 +1,7 @@
 //! A diagram drawn to fit a given room: whole where it fits, then with less in
 //! each box, and as a list of links where no drawing fits.
 
-use crate::layout::{self, clip};
+use crate::layout::{self, clip, Layout, Room};
 use crate::spec::{Direction, Spec};
 use crate::text::{self, Run};
 use crate::theme::{kind_color, ACCENT, EDGE, MUTED};
@@ -9,7 +9,6 @@ use unicode_width::UnicodeWidthStr;
 
 /// How many lines a box's label may be broken into.
 const LABEL_LINES: usize = 3;
-const EDGE_LABEL: usize = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -48,20 +47,24 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines.iter().map(|line| clip(line, width)).collect()
 }
 
-/// The diagram with its rows left out and its labels in `width` columns.
-fn reduced(spec: &Spec, width: usize, has_edge_labels: bool) -> Spec {
+/// The diagram with its labels in `width` columns, and its rows left out or
+/// cut to the same width.
+fn reduced(spec: &Spec, width: usize, has_rows: bool, edge_label: Option<usize>) -> Spec {
     let mut spec = spec.clone();
     for node in &mut spec.nodes {
         node.lines = wrap(node.label(), width);
-        node.rows.clear();
+        if !has_rows {
+            node.rows.clear();
+        }
+        for row in &mut node.rows {
+            *row = clip(row, width);
+        }
+        // The kind is on the border, and may not make the box wider.
+        node.kind_width = Some(width.saturating_sub(2));
     }
     for edge in &mut spec.edges {
-        edge.label = edge
-            .label
-            .take()
-            .filter(|_| has_edge_labels)
-            .map(|label| clip(&label, EDGE_LABEL));
-        if !has_edge_labels {
+        edge.label = edge.label.take().and_then(|label| Some(clip(&label, edge_label?)));
+        if edge_label.is_none() {
             // Without its counts an edge still has the ends it was drawn with.
             edge.arrow = Some(edge.arrow());
             edge.from_count = None;
@@ -114,25 +117,60 @@ fn list(spec: &Spec, selected: Option<usize>, width: usize) -> Vec<Vec<Run>> {
     lines
 }
 
+/// A way to draw the diagram, and the layout that way gives it.
+pub struct Fitted {
+    pub form: Form,
+    pub spec: Spec,
+    pub layout: Layout,
+}
+
+/// The ways to draw a diagram in `width` columns, the fullest first.
+fn ways(spec: &Spec, width: usize) -> impl Iterator<Item = Fitted> + '_ {
+    let whole = |is_tight| Room { is_tight, ..Room::default() };
+    // Wide ranks are broken over several: more of them the less there is room.
+    let broken = move |share: i32| Room {
+        is_tight: true,
+        width: Some(i32::try_from(width).unwrap_or(i32::MAX / 4) / 4 * share),
+        title: None,
+    };
+    let is_down = spec.direction == Direction::TopBottom;
+    // Only a diagram that runs down has ranks that can be broken.
+    let down = move |spec: Spec| if is_down { spec } else { turned(&spec) };
+    type Way<'a> = (Form, Box<dyn Fn() -> Spec + 'a>, Room);
+    let mut ways: Vec<Way> = vec![
+        (Form::Full, Box::new(|| spec.clone()), whole(false)),
+        (Form::Full, Box::new(|| turned(spec)), whole(false)),
+        (Form::Full, Box::new(|| spec.clone()), whole(true)),
+        (Form::Full, Box::new(|| turned(spec)), whole(true)),
+    ];
+    for share in [4, 3, 2] {
+        ways.push((Form::Full, Box::new(move || down(spec.clone())), broken(share)));
+    }
+    let smaller = [(24, true, Some(14)), (18, true, Some(12)), (14, false, Some(10)), (10, false, Some(8)), (8, false, None)];
+    for (label, has_rows, edge_label) in smaller {
+        let small = move || reduced(spec, label, has_rows, edge_label);
+        let title = Some(label as i32);
+        let tight = Room { title, ..whole(true) };
+        ways.push((Form::Compact, Box::new(small), tight));
+        ways.push((Form::Compact, Box::new(move || turned(&small())), tight));
+        for share in [4, 3, 2, 0] {
+            ways.push((Form::Compact, Box::new(move || down(small())), Room { title, ..broken(share) }));
+        }
+    }
+    ways.into_iter().filter_map(move |(form, spec, room)| {
+        let spec = spec();
+        let layout = layout::compute_in(&spec, room);
+        (layout.width as usize <= width).then_some(Fitted { form, spec, layout })
+    })
+}
+
 /// The fullest drawing of the diagram within `width` columns and `height` rows.
 ///
 /// `width` is never passed, as a line that is too long is broken up. `height`
 /// may be, by half: a page scrolls, and a picture says more than a list.
 pub fn fit(spec: &Spec, selected: Option<usize>, width: usize, height: usize) -> Drawing {
-    let candidates = [
-        (Form::Full, spec.clone()),
-        (Form::Full, turned(spec)),
-        (Form::Compact, reduced(spec, 24, true)),
-        (Form::Compact, turned(&reduced(spec, 24, true))),
-        (Form::Compact, reduced(spec, 14, false)),
-        (Form::Compact, turned(&reduced(spec, 14, false))),
-    ];
     let mut shortest: Option<Drawing> = None;
-    for (form, spec) in candidates {
-        let layout = layout::compute(&spec);
-        if layout.width as usize > width {
-            continue;
-        }
+    for Fitted { form, spec, layout } in ways(spec, width) {
         let lines = text::draw(&spec, &layout, selected).to_runs();
         if lines.len() <= height {
             return Drawing { form, lines };
@@ -144,6 +182,11 @@ pub fn fit(spec: &Spec, selected: Option<usize>, width: usize, height: usize) ->
     shortest
         .filter(|drawing| drawing.lines.len() <= height.saturating_add(height / 2))
         .unwrap_or_else(|| Drawing { form: Form::List, lines: list(spec, selected, width) })
+}
+
+/// The fullest layout no wider than `width`, for a view that scrolls down.
+pub fn fit_width(spec: &Spec, width: usize) -> Option<Fitted> {
+    ways(spec, width).next()
 }
 
 #[cfg(test)]
@@ -210,6 +253,27 @@ mod tests {
         let list = fit(&spec, None, 20, 30);
         assert_eq!(list.form, Form::List);
         assert!(words(&list).contains(&"● Web app".to_string()));
+    }
+
+    #[test]
+    fn a_narrow_page_still_gets_a_picture() {
+        let platform = Spec::parse(include_str!("../examples/platform.mmd")).unwrap();
+        for (spec, width) in [(services(), 36), (platform, 40)] {
+            let drawing = fit(&spec, None, width, 200);
+            assert_ne!(drawing.form, Form::List, "{width}");
+            let all = words(&drawing).join("\n");
+            assert!(all.contains("API") && all.contains("gateway"));
+        }
+    }
+
+    #[test]
+    fn a_wide_rank_is_broken_over_several() {
+        let ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let text = format!("flowchart TD\nroot --> {}", ids.join(" & "));
+        let drawing = fit(&Spec::parse(&text).unwrap(), None, 36, 200);
+        assert_eq!(drawing.form, Form::Full);
+        let all = words(&drawing).join("\n");
+        assert!(ids.iter().all(|id| all.contains(&format!("│  {id}  │"))), "{all}");
     }
 
     #[test]

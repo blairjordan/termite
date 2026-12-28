@@ -36,6 +36,10 @@ pub struct Node {
     /// The label broken into lines, where it is drawn in less room.
     #[serde(skip)]
     pub lines: Vec<String>,
+    /// The columns there are for the kind: a longer one is left out, as the
+    /// colour shows it too.
+    #[serde(skip)]
+    pub kind_width: Option<usize>,
 }
 
 impl Node {
