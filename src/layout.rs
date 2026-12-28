@@ -891,8 +891,7 @@ pub fn compute_in(spec: &Spec, room: Room) -> Layout {
     // Rows for the borders that end after a rank, and that begin before one.
     let mut closing = vec![0i32; rank_count];
     let mut opening = vec![0i32; rank_count + 1];
-    for group in 0..tree.len() {
-        let (first, last) = tree.span[group];
+    for (group, &(first, last)) in tree.span.iter().enumerate() {
         closing[last] = closing[last].max(depth(group, false));
         opening[first] = opening[first].max(depth(group, true));
     }
