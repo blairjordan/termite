@@ -1,6 +1,7 @@
 //! termite: keyboard-navigable diagrams in the terminal.
 
 mod app;
+mod charts;
 mod fit;
 mod groups;
 mod layout;
@@ -14,7 +15,7 @@ mod tracks;
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use spec::Spec;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -125,15 +126,17 @@ fn main() -> Result<()> {
                 width.unwrap_or(usize::MAX),
                 height.unwrap_or(usize::MAX),
             );
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "form": drawing.form, "lines": drawing.lines })
-                );
+            let text = if json {
+                serde_json::json!({ "form": drawing.form, "lines": drawing.lines }).to_string()
             } else {
-                for line in &drawing.lines {
-                    println!("{}", line.iter().map(|run| run.text.as_str()).collect::<String>());
-                }
+                let lines = drawing.lines.iter();
+                let lines = lines.map(|line| line.iter().map(|run| run.text.as_str()).collect::<String>());
+                lines.collect::<Vec<_>>().join("\n")
+            };
+            match writeln!(std::io::stdout(), "{text}") {
+                // Whoever reads this, such as `head`, may stop before the end.
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                written => written?,
             }
         }
         Command::Render { spec, out, select, cell } => {

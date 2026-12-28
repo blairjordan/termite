@@ -1,5 +1,6 @@
 //! The diagram a caller hands in: nodes, edges and a direction.
 
+use crate::charts::Chart;
 use crate::mermaid;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -139,6 +140,9 @@ pub struct Spec {
     /// A group that only a node names is added with its id as its label.
     #[serde(default)]
     pub groups: Vec<Group>,
+    /// What is drawn instead of boxes and links. Only Mermaid has these.
+    #[serde(skip)]
+    pub chart: Option<Chart>,
 }
 
 impl Spec {

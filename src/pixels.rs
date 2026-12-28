@@ -1,16 +1,18 @@
 //! The diagram drawn as pixels: an SVG built from the layout, rasterised by
 //! resvg, for terminals with a graphics protocol.
 
+use crate::charts::{DotShape, Mark, Shape, Tip};
 use crate::layout::{
     clip, kind_of, label_of, label_top, loop_of, rows_of, Heading, Layout, Port, MAX_LABEL,
 };
 use crate::spec::{Direction, Spec, Stroke};
-use crate::text::is_incident;
+use crate::text::{ink_color, is_incident};
 use crate::theme::{hex, kind_color, mix, Rgb, ACCENT, EDGE, FRAME};
 use anyhow::{anyhow, Result};
 use image::RgbaImage;
 use resvg::{tiny_skia, usvg};
 use std::fmt::Write;
+use unicode_width::UnicodeWidthStr;
 
 const SANS: &str = "Inter, Noto Sans, DejaVu Sans, Liberation Sans, Arial, sans-serif";
 const MONO: &str = "JetBrains Mono, DejaVu Sans Mono, Liberation Mono, monospace";
@@ -64,7 +66,7 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
         let rect = frame.rect;
         let _ = write!(
             out,
-            r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{:.1}" fill="{}" fill-opacity="0.05" stroke="{}" stroke-width="{:.2}"/><text x="{:.1}" y="{:.1}" font-family="{SANS}" font-size="{:.1}" font-weight="bold" fill="{}">{}</text>"#,
+            r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{:.1}" fill="{}" fill-opacity="0.05" stroke="{}" stroke-width="{:.2}"/>"#,
             (rect.x as f32 + 0.5) * cw,
             (rect.y as f32 + 0.1) * ch,
             (rect.w as f32 - 1.0) * cw,
@@ -73,13 +75,24 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
             hex(ink),
             hex(FRAME),
             ch * 0.06,
-            frame.title_at.0 as f32 * cw,
-            (frame.title_at.1 as f32 + 0.85) * ch,
-            ch * 0.6,
-            hex(quiet),
-            escape(&frame.title),
         );
     }
+    let titles: String = layout
+        .frames
+        .iter()
+        .map(|frame| {
+            format!(
+                r#"<text x="{:.1}" y="{:.1}" font-family="{SANS}" font-size="{:.1}" font-weight="bold" fill="{}" stroke="{}" stroke-width="{:.1}" paint-order="stroke">{}</text>"#,
+                frame.title_at.0 as f32 * cw,
+                (frame.title_at.1 as f32 + 0.85) * ch,
+                ch * 0.6,
+                hex(quiet),
+                hex(background),
+                ch * 0.2,
+                escape(&frame.title),
+            )
+        })
+        .collect();
 
     // A port sits on the cell boundary; a node's border is drawn inside it.
     let place = |port: Port, is_start: bool| -> (f32, f32) {
@@ -192,6 +205,15 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
         );
     }
 
+    if let Some(marks) = &layout.marks {
+        for mark in marks {
+            draw_mark(&mut out, spec, mark, selected, cell, background, ink);
+        }
+        out.push_str(&titles);
+        out.push_str("</svg>");
+        return out;
+    }
+    out.push_str(&titles);
     for (i, node) in spec.nodes.iter().enumerate() {
         let rect = layout.nodes[i];
         let is_selected = i == selected;
@@ -276,6 +298,171 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
 
     out.push_str("</svg>");
     out
+}
+
+/// One mark of a chart, as the character renderer places it.
+fn draw_mark(
+    out: &mut String,
+    spec: &Spec,
+    mark: &Mark,
+    selected: usize,
+    (cw, ch): (f32, f32),
+    background: Rgb,
+    ink: Rgb,
+) {
+    let is_selected = mark.node == Some(selected);
+    let color = hex(match ink_color(mark, Some(selected)) {
+        None => ink,
+        Some(color) if is_dark(background) => color,
+        Some(color) => mix(color, ink, 0.25),
+    });
+    // The middle of a cell.
+    let point = |(x, y): (i32, i32)| ((x as f32 + 0.5) * cw, (y as f32 + 0.5) * ch);
+    let thin = ch * if is_selected { 0.12 } else { 0.07 };
+    // Words on a line of the drawing hide it; those in a box have no need to.
+    let text = |out: &mut String, x: f32, y: f32, back: Rgb, is_bold: bool, words: &str| {
+        let weight = if is_bold { "bold" } else { "normal" };
+        let _ = write!(
+            out,
+            r#"<text x="{x:.1}" y="{:.1}" font-family="{SANS}" font-size="{:.1}" font-weight="{weight}" text-anchor="middle" fill="{color}" stroke="{}" stroke-width="{:.1}" paint-order="stroke">{}</text>"#,
+            y + ch * 0.24,
+            ch * 0.68,
+            hex(back),
+            if back == background { ch * 0.25 } else { 0.0 },
+            escape(words),
+        );
+    };
+    let _ = match &mark.shape {
+        Shape::Text { at, text: words, is_bold } => {
+            // Placed by its middle, as letters here are narrower than a cell.
+            let x = (at.0 as f32 + words.width() as f32 / 2.0) * cw;
+            text(out, x, (at.1 as f32 + 0.5) * ch, background, *is_bold || is_selected, words.trim());
+            Ok(())
+        }
+        Shape::Line { from, to, stroke } => {
+            let ((x1, y1), (x2, y2)) = (point(*from), point(*to));
+            let dashes = match stroke {
+                Stroke::Dotted => format!(r#" stroke-dasharray="{:.1} {:.1}""#, ch * 0.2, ch * 0.2),
+                _ => String::new(),
+            };
+            let weight = if *stroke == Stroke::Thick { thin * 4.0 } else { thin };
+            write!(
+                out,
+                r#"<line x1="{x1:.1}" y1="{y1:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="{color}" stroke-width="{weight:.2}" stroke-linecap="round"{dashes}/>"#
+            )
+        }
+        Shape::Head { at, way, tip } => {
+            let (x, y) = point(*at);
+            let (dx, dy) = match way {
+                Heading::Left => (-1.0, 0.0),
+                Heading::Right => (1.0, 0.0),
+                Heading::Up => (0.0, -1.0),
+                Heading::Down => (0.0, 1.0),
+            };
+            let size = ch * 0.25;
+            // The tip touches the line in the next cell, and the wings trail.
+            let (tx, ty) = (x + dx * cw * 0.8, y + dy * ch * 0.5);
+            let (bx, by) = (tx - dx * size * 1.6, ty - dy * size * 1.6);
+            let wings = [(bx + dy * size, by + dx * size), (bx - dy * size, by - dx * size)];
+            match tip {
+                Tip::Cross => write!(
+                    out,
+                    r#"<path d="M{:.1} {:.1}L{:.1} {:.1}M{:.1} {:.1}L{:.1} {:.1}" stroke="{color}" stroke-width="{:.2}"/>"#,
+                    x - size, y - size, x + size, y + size, x - size, y + size, x + size, y - size, thin * 1.5,
+                ),
+                Tip::Open => write!(
+                    out,
+                    r#"<path d="M{:.1} {:.1}L{tx:.1} {ty:.1}L{:.1} {:.1}" fill="none" stroke="{color}" stroke-width="{:.2}"/>"#,
+                    wings[0].0, wings[0].1, wings[1].0, wings[1].1, thin * 1.3,
+                ),
+                Tip::Arrow => write!(
+                    out,
+                    r#"<polygon points="{tx:.1},{ty:.1} {:.1},{:.1} {:.1},{:.1}" fill="{color}"/>"#,
+                    wings[0].0, wings[0].1, wings[1].0, wings[1].1,
+                ),
+            }
+        }
+        Shape::Card { rect, lines } => {
+            let tint = kind_color(mark.node.and_then(|node| spec.nodes[node].kind.as_deref()));
+            let _ = write!(
+                out,
+                r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{:.1}" fill="{}" stroke="{}" stroke-width="{thin:.2}"/>"#,
+                (rect.x as f32 + 0.5) * cw,
+                (rect.y as f32 + 0.3) * ch,
+                (rect.w as f32 - 1.0) * cw,
+                (rect.h as f32 - 0.6) * ch,
+                ch * 0.4,
+                hex(mix(background, tint, if is_selected { 0.26 } else { 0.15 })),
+                hex(if is_selected { ACCENT } else { tint }),
+            );
+            let fill = mix(background, tint, 0.15);
+            for (n, line) in lines.iter().enumerate() {
+                let x = (rect.x as f32 + rect.w as f32 / 2.0) * cw;
+                text(out, x, (rect.y as f32 + 1.5 + n as f32) * ch, fill, true, line);
+            }
+            Ok(())
+        }
+        Shape::Bar { x, y, length } => write!(
+            out,
+            r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{:.1}" fill="{color}"/>"#,
+            *x as f32 * cw,
+            (*y as f32 + 0.12) * ch,
+            length.max(0.1) * cw,
+            ch * 0.76,
+            ch * 0.1,
+        ),
+        // The axis runs through the middle of the row below the base.
+        Shape::Column { x, width, base, tip } => write!(
+            out,
+            r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="{color}"/>"#,
+            (*x as f32 + 0.08) * cw,
+            tip.min(*base as f32) * ch,
+            (*width as f32 - 0.16) * cw,
+            ((*base as f32 - tip).abs() + if *tip < *base as f32 { 0.5 } else { 0.0 }) * ch,
+        ),
+        Shape::Plot { points } => {
+            let place = |&(x, y): &(i32, f32)| ((x as f32 + 0.5) * cw, y * ch);
+            let path: Vec<String> =
+                points.iter().map(place).map(|(x, y)| format!("{x:.1},{y:.1}")).collect();
+            let _ = write!(
+                out,
+                r#"<polyline points="{}" fill="none" stroke="{color}" stroke-width="{:.2}" stroke-linejoin="round"/>"#,
+                path.join(" "),
+                ch * 0.13,
+            );
+            for (x, y) in points.iter().map(place) {
+                let _ = write!(out, r#"<circle cx="{x:.1}" cy="{y:.1}" r="{:.1}" fill="{color}"/>"#, ch * 0.2);
+            }
+            Ok(())
+        }
+        Shape::Dot { at, shape } => {
+            let ((x, y), size) = (point(*at), ch * 0.32);
+            match shape {
+                DotShape::Round => {
+                    write!(out, r#"<circle cx="{x:.1}" cy="{y:.1}" r="{size:.1}" fill="{color}"/>"#)
+                }
+                DotShape::Ring => write!(
+                    out,
+                    r#"<circle cx="{x:.1}" cy="{y:.1}" r="{size:.1}" fill="{}" stroke="{color}" stroke-width="{:.1}"/>"#,
+                    hex(background),
+                    size * 0.6,
+                ),
+                DotShape::Square => write!(
+                    out,
+                    r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="{color}"/>"#,
+                    x - size,
+                    y - size,
+                    size * 2.0,
+                    size * 2.0,
+                ),
+                DotShape::Cross => write!(
+                    out,
+                    r#"<path d="M{:.1} {:.1}L{:.1} {:.1}M{:.1} {:.1}L{:.1} {:.1}" stroke="{color}" stroke-width="{:.1}"/>"#,
+                    x - size, y - size, x + size, y + size, x - size, y + size, x + size, y - size, size * 0.6,
+                ),
+            }
+        }
+    };
 }
 
 /// The scale and offset that fit the diagram in the view, the selected node

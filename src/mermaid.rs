@@ -1,4 +1,5 @@
-//! Mermaid flowcharts and entity relationship diagrams, read into a `Spec`.
+//! Mermaid, read into a `Spec`: flowcharts and entity relationship diagrams
+//! here, and the others by `charts`.
 //!
 //! Mermaid has no place for the text of the detail panel, so termite reads it
 //! from comments, which every other Mermaid program skips:
@@ -8,6 +9,7 @@
 //! %% kind api: service
 //! ```
 
+use crate::charts;
 use crate::spec::{Arrow, Direction, Edge, Group, Node, Spec, Stroke};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
@@ -23,15 +25,16 @@ pub fn parse(text: &str) -> Result<Spec> {
         if line.starts_with("%%{") {
             while !line.contains("}%%") {
                 let Some((_, more)) = lines.next() else { break };
-                line = more.to_string();
+                line.push_str(more);
             }
+            reader.directives.push_str(&line);
             continue;
         }
         if let Some(comment) = line.strip_prefix("%%") {
             reader.note(comment);
             continue;
         }
-        let read = match kind {
+        let read = match &mut kind {
             None if line.is_empty() => Ok(()),
             None => reader.header(&line).map(|found| kind = Some(found)),
             Some(Kind::Flowchart) => {
@@ -42,11 +45,18 @@ pub fn parse(text: &str) -> Result<Spec> {
                 reader.flowchart(&line)
             }
             Some(Kind::Entities) => reader.entities(&line),
+            Some(Kind::Chart(_)) if reader.is_description(&line) => Ok(()),
+            Some(Kind::Chart(chart)) => {
+                // A comment may follow a step on its line.
+                chart.line(line.split(" %%").next().unwrap_or("").trim())
+            }
         };
         read.with_context(|| format!("line {}", at + 1))?;
     }
-    if kind.is_none() {
-        bail!("the text is neither JSON nor Mermaid: it has no `flowchart` or `erDiagram` line");
+    match kind {
+        None => bail!("the text is neither JSON nor Mermaid: it has no line such as `flowchart TD`"),
+        Some(Kind::Chart(chart)) => chart.finish(&mut reader.spec)?,
+        _ => {}
     }
     reader.finish()
 }
@@ -76,7 +86,7 @@ fn is_open(text: &str) -> bool {
 }
 
 /// A label as it reads: quotes, tags and Markdown marks taken off.
-fn words(text: &str) -> String {
+pub fn words(text: &str) -> String {
     let mut text = text.trim();
     for quote in ["\"", "'", "`"] {
         if text.len() >= 2 {
@@ -129,10 +139,10 @@ fn entity(text: &str) -> Option<(String, usize)> {
     Some((read.to_string(), end + 1))
 }
 
-#[derive(Clone, Copy)]
 enum Kind {
     Flowchart,
     Entities,
+    Chart(Box<dyn charts::Reader>),
 }
 
 #[derive(Default)]
@@ -141,6 +151,8 @@ struct Reader {
     index: HashMap<String, usize>,
     /// The ids of the subgraphs the reader is inside.
     groups: Vec<String>,
+    /// The text of the `%%{ }%%` blocks.
+    directives: String,
     /// What comments and `click` lines say of a node, which may come first.
     details: Vec<(String, String)>,
     tooltips: Vec<(String, String)>,
@@ -195,9 +207,12 @@ impl Reader {
                 self.entities(rest)?;
                 Ok(Kind::Entities)
             }
-            _ => bail!(
-                "termite draws `flowchart` and `erDiagram`, and this diagram starts with `{first}`"
-            ),
+            _ => match charts::reader(first, rest, &self.directives) {
+                Some(chart) => Ok(Kind::Chart(chart?)),
+                None => bail!(
+                    "termite draws `flowchart`, `erDiagram`, `sequenceDiagram`, `gitGraph`, `pie` and `xychart-beta`, and this diagram starts with `{first}`"
+                ),
+            },
         }
     }
 
@@ -584,7 +599,7 @@ fn relationship(text: &str) -> Result<(&'static str, Stroke, &'static str)> {
 }
 
 /// The first word and what follows the blanks after it.
-fn split_word(text: &str) -> (&str, &str) {
+pub fn split_word(text: &str) -> (&str, &str) {
     let text = text.trim_start();
     match text.find(char::is_whitespace) {
         Some(at) => (&text[..at], text[at..].trim_start()),
@@ -935,7 +950,7 @@ mod tests {
 
     #[test]
     fn what_termite_cannot_read_is_refused_with_its_line() {
-        assert!(refusal("sequenceDiagram\nA->>B: hi").contains("sequenceDiagram"));
+        assert!(refusal("journey\nA->>B: hi").contains("sequenceDiagram"));
         assert!(refusal("graph TD\na-->b\nb-->").starts_with("line 3"));
         assert!(refusal("graph TD\na[open").contains("not closed"));
         assert!(refusal("erDiagram\nA one to many B : x").contains("line 2"));
@@ -946,12 +961,21 @@ mod tests {
     fn broken_text_is_refused_and_never_panics() {
         let whole = "graph TD\na[\"é <b>x\"] -- né --> b{y}\nb -.->|z| c@{ shape: cyl }\nsubgraph s [T]\nd:::k & e\nend\nclick a \"u\" \"t\"";
         let er = "erDiagram\nA ||--o{ \"B é\" : \"x\"\nA {\n uuid id PK \"né\"\n}";
-        for text in [whole, er] {
+        let sequence = "sequenceDiagram\nautonumber\nactor é as \"Né\"\nbox #fff T\nparticipant b\nend\né->>+b: hé<br/>y\nalt x\nb--)-é: z\nelse\nNote over é,b: n\nend";
+        let git = "gitGraph TB:\ncommit id: \"é\" tag: \"v1\"\nbranch \"b é\" order: 2\ncommit\ncheckout main\nmerge \"b é\" type: REVERSE\ncherry-pick id: \"é\"";
+        let pie = "pie showData title Né\n\"a: é\" : 3.5\n\"b\" : 0";
+        let xy = "xychart-beta horizontal\nx-axis \"é\" [a, \"b, é\"]\ny-axis y -5 --> 9\nbar \"é\" [1, -2]\nline [3, 4]";
+        for text in [whole, er, sequence, git, pie, xy] {
             for (at, _) in text.char_indices() {
-                let _ = Spec::parse(&text[..at]);
                 let _ = Spec::parse(&text[at..]);
-                let _ = Spec::parse(&format!("graph TD\n{}", &text[at..]));
-                let _ = Spec::parse(&format!("erDiagram\n{}", &text[at..]));
+                let kinds = ["graph TD", "erDiagram", "sequenceDiagram", "gitGraph", "pie", "xychart-beta"];
+                let texts = kinds.map(|kind| format!("{kind}\n{}", &text[at..]));
+                for text in texts.iter().map(String::as_str).chain([&text[..at]]) {
+                    // What can be read can be drawn, whatever it says.
+                    if let Ok(spec) = Spec::parse(text) {
+                        crate::fit::fit(&spec, Some(0), 40, 100);
+                    }
+                }
             }
         }
     }

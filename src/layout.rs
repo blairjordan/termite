@@ -12,6 +12,7 @@
 //! others apart, so that they meet only by crossing. `groups` keeps the
 //! members of a group in a box of their own.
 
+use crate::charts::Mark;
 use crate::groups::{Item, Rules, Tree};
 use crate::spec::{Arrow, Direction, Edge, Node, Spec, Stroke};
 use crate::tracks::{self, Net};
@@ -74,26 +75,32 @@ pub struct Route {
 impl Route {
     /// The cells of the path in order, each with the neighbours it joins.
     pub fn cells(&self) -> Vec<((i32, i32), u8)> {
-        let mut cells = vec![(self.corners[0], 0)];
-        for pair in self.corners.windows(2) {
-            let (mut at, to) = (pair[0], pair[1]);
-            let step = ((to.0 - at.0).signum(), (to.1 - at.1).signum());
-            let (ahead, behind) = match step {
-                (1, _) => (RIGHT, LEFT),
-                (-1, _) => (LEFT, RIGHT),
-                (_, 1) => (DOWN, UP),
-                _ => (UP, DOWN),
-            };
-            while at != to {
-                if let Some(last) = cells.last_mut() {
-                    last.1 |= ahead;
-                }
-                at = (at.0 + step.0, at.1 + step.1);
-                cells.push((at, behind));
-            }
-        }
-        cells
+        path_cells(&self.corners)
     }
+}
+
+/// The cells of a path given by its corners, in order, each with the
+/// neighbours it joins.
+pub fn path_cells(corners: &[(i32, i32)]) -> Vec<((i32, i32), u8)> {
+    let mut cells = vec![(corners[0], 0)];
+    for pair in corners.windows(2) {
+        let (mut at, to) = (pair[0], pair[1]);
+        let step = ((to.0 - at.0).signum(), (to.1 - at.1).signum());
+        let (ahead, behind) = match step {
+            (1, _) => (RIGHT, LEFT),
+            (-1, _) => (LEFT, RIGHT),
+            (_, 1) => (DOWN, UP),
+            _ => (UP, DOWN),
+        };
+        while at != to {
+            if let Some(last) = cells.last_mut() {
+                last.1 |= ahead;
+            }
+            at = (at.0 + step.0, at.1 + step.1);
+            cells.push((at, behind));
+        }
+    }
+    cells
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +121,8 @@ pub struct Layout {
     pub routes: Vec<Route>,
     /// The boxes round groups, each before the ones inside it.
     pub frames: Vec<Frame>,
+    /// What a chart draws; `None` where the nodes are boxes.
+    pub marks: Option<Vec<Mark>>,
 }
 
 /// The border round a group.
@@ -612,6 +621,9 @@ pub fn compute(spec: &Spec) -> Layout {
 }
 
 pub fn compute_in(spec: &Spec, room: Room) -> Layout {
+    if let Some(chart) = &spec.chart {
+        return chart.layout(spec, room.width);
+    }
     let is_down = spec.direction == Direction::TopBottom;
     let mut tree = Tree::new(spec);
     let count = spec.nodes.len();
@@ -1003,7 +1015,7 @@ pub fn compute_in(spec: &Spec, room: Room) -> Layout {
         }
     }
 
-    Layout { direction: spec.direction, width, height, nodes, routes, frames }
+    Layout { direction: spec.direction, width, height, nodes, routes, frames, marks: None }
 }
 
 fn title_of(spec: &Spec, group: usize) -> String {
@@ -1529,6 +1541,23 @@ pub fn neighbor(layout: &Layout, from: usize, heading: Heading) -> Option<usize>
             Heading::Down => (dy, dx),
         };
         if forward <= 0.5 {
+            continue;
+        }
+        if layout.marks.is_some() {
+            // The parts of a chart are wide and flat, or side by side: one is
+            // straight ahead if any of it is, and the next in line is nearest.
+            let apart = |a: i32, a_size: i32, b: i32, b_size: i32| {
+                (a - (b + b_size - 1)).max(b - (a + a_size - 1)).max(0) as f32
+            };
+            let own = &layout.nodes[from];
+            let aside = match heading {
+                Heading::Left | Heading::Right => 2.0 * apart(own.y, own.h, rect.y, rect.h),
+                Heading::Up | Heading::Down => apart(own.x, own.w, rect.x, rect.w),
+            };
+            let score = forward + aside * 0.05;
+            if best.is_none_or(|(least, _)| score < least) {
+                best = Some((score, i));
+            }
             continue;
         }
         // Outside a wide cone ahead, a node is reached only if nothing else is.

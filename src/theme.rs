@@ -42,6 +42,11 @@ pub fn kind_color(kind: Option<&str>) -> Rgb {
     }
 }
 
+/// One of a set of colours, such as those of the slices of a pie.
+pub fn series(at: usize) -> Rgb {
+    PALETTE[at % PALETTE.len()]
+}
+
 pub fn hex((r, g, b): Rgb) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }

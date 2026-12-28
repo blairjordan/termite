@@ -88,6 +88,22 @@ fn list(spec: &Spec, selected: Option<usize>, width: usize) -> Vec<Vec<Run>> {
     let run = |text: String, color, is_bold| Run { text, color, is_bold };
     let mut lines = Vec::new();
     for (i, node) in spec.nodes.iter().enumerate() {
+        if spec.chart.is_some() {
+            // A step or a value, with the first thing its panel says.
+            let is_selected = selected == Some(i);
+            let label = clip(node.label(), width.saturating_sub(2));
+            let room = width.saturating_sub(label.width() + 4);
+            let detail = node.detail.as_deref().and_then(|detail| detail.lines().next());
+            let mut line = vec![
+                run("● ".into(), Some(kind_color(node.kind.as_deref())), false),
+                run(label, is_selected.then_some(ACCENT), true),
+            ];
+            if let Some(detail) = detail.filter(|_| room > 3) {
+                line.push(run(format!("  {}", clip(detail, room)), Some(MUTED), false));
+            }
+            lines.push(line);
+            continue;
+        }
         let edges: Vec<_> = spec.edges.iter().filter(|edge| edge.from == node.id).collect();
         if edges.is_empty() && spec.edges.iter().any(|edge| edge.to == node.id) {
             continue;
@@ -126,11 +142,12 @@ pub struct Fitted {
 
 /// The ways to draw a diagram in `width` columns, the fullest first.
 fn ways(spec: &Spec, width: usize) -> impl Iterator<Item = Fitted> + '_ {
+    let columns = i32::try_from(width).unwrap_or(i32::MAX / 4);
     let whole = |is_tight| Room { is_tight, ..Room::default() };
     // Wide ranks are broken over several: more of them the less there is room.
     let broken = move |share: i32| Room {
         is_tight: true,
-        width: Some(i32::try_from(width).unwrap_or(i32::MAX / 4) / 4 * share),
+        width: Some(columns / 4 * share),
         title: None,
     };
     let is_down = spec.direction == Direction::TopBottom;
@@ -143,11 +160,18 @@ fn ways(spec: &Spec, width: usize) -> impl Iterator<Item = Fitted> + '_ {
         (Form::Full, Box::new(|| spec.clone()), whole(true)),
         (Form::Full, Box::new(|| turned(spec)), whole(true)),
     ];
-    for share in [4, 3, 2] {
+    if spec.chart.is_some() {
+        // A chart finds its own way to fit.
+        ways.truncate(1);
+        let own = Room { width: Some(columns), ..Room::default() };
+        ways.push((Form::Compact, Box::new(|| spec.clone()), own));
+    }
+    let is_chart = spec.chart.is_some();
+    for share in [4, 3, 2].into_iter().filter(|_| !is_chart) {
         ways.push((Form::Full, Box::new(move || down(spec.clone())), broken(share)));
     }
     let smaller = [(24, true, Some(14)), (18, true, Some(12)), (14, false, Some(10)), (10, false, Some(8)), (8, false, None)];
-    for (label, has_rows, edge_label) in smaller {
+    for (label, has_rows, edge_label) in smaller.into_iter().filter(|_| !is_chart) {
         let small = move || reduced(spec, label, has_rows, edge_label);
         let title = Some(label as i32);
         let tight = Room { title, ..whole(true) };
