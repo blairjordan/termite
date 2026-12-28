@@ -1,8 +1,8 @@
 # termite
 
 Diagrams in the terminal that you walk with the arrow keys: flows, service
-architectures, entity relationships, sequences, states, classes, plans, mind maps
-and charts. A node may open into a diagram of its own.
+architectures, entity relationships, sequences, states, classes, plans, boards,
+mind maps and charts. A node may open into a diagram of its own.
 
 A diagram is a Mermaid file, or a JSON file of nodes and edges (see
 `examples/`). termite draws it as pixels where the terminal has a graphics
@@ -67,6 +67,10 @@ A drawing takes a few milliseconds.
 | Mind map | `mindmap` | ideas |
 | Timeline | `timeline` | periods and events |
 | Gantt chart | `gantt` | tasks and milestones |
+| C4 | `C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`, `c4-beta` | people, systems, containers and components |
+| Kanban board | `kanban` | columns and cards |
+| Treemap | `treemap-beta` | sections and what is in them |
+| Quadrant chart | `quadrantChart` | points |
 
 Mermaid has no place for the text of the detail panel, so termite takes it from comments. GitHub and
 every other Mermaid program skip those, and draw the same file as usual:
@@ -103,7 +107,11 @@ comments after the node, or name a file beside this one:
     %% inside db: shop.mmd
 
 An inner diagram may have others inside it, each with one more `%%`. Try
-`termite view examples/inside.mmd`.
+`termite view examples/inside.mmd`, or `examples/bank.mmd` for a C4 system, its
+containers and their components.
+
+A section of a treemap opens without any comment, into a map of what is in it.
+What is too small for a tile is named below the map, and has more room there.
 
 ### Ids
 
@@ -114,6 +122,12 @@ An inner diagram may have others inside it, each with one more `%%`. Try
 
 - A note in a state or a class diagram is shown in the panel of what it is
   about, and not in the drawing.
+
+- What a C4 element is for is shown in the panel, and so is what a relation is
+  made with. `Rel_Up` and its like are drawn as `Rel`.
+- A card on a board has the colour of its `priority`. Its `ticket` and who it is
+  `assigned` to are under its words. These go in `@{ }` as Mermaid has it, or in
+  lines of their own further in than the card.
 
 A `direction` inside a subgraph is not used, and neither are colours from
 `style` and `classDef`. A Gantt chart has no line for today.
@@ -140,6 +154,7 @@ of Mermaid, or the name of a file.
 `direction` is `TB` (top to bottom, the default), `LR`, `BT` or `RL`. `kind` is free text
 that picks the colour. An edge may also have:
 
+- `detail`: more about it, for the panel of the nodes it joins
 - `from_count` and `to_count`: how many there are at each end, such as `1`,
   `0..1` or `0..*`
 - `arrow`: `forward`, `back`, `none` or `both`. The default is `forward`, or

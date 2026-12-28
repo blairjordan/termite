@@ -3,7 +3,7 @@
 
 use crate::charts::{DotShape, Hold, Mark, Shape, Tip};
 use crate::layout::{
-    clip, kind_of, label_of, label_top, loop_of, rows_of, Heading, Layout, Port, MAX_LABEL,
+    clip, kind_of, label_of, label_top, loop_of, rows_of, Heading, Layout, Port, Rect, MAX_LABEL,
 };
 use crate::spec::{Head, Spec, Stroke, OPENS};
 use crate::text::{ink_color, is_incident};
@@ -222,6 +222,12 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
         for mark in marks {
             draw_mark(&mut out, spec, mark, selected, cell, background, ink);
         }
+        // Those inside a tile are drawn over its border.
+        for mark in marks.iter().filter(|mark| mark.node == Some(selected)) {
+            if let Shape::Tile { rect, .. } = &mark.shape {
+                out.push_str(&tile(rect, cell, "none", &hex(ACCENT), ch * 0.12));
+            }
+        }
         out.push_str(&titles);
         out.push_str("</svg>");
         return out;
@@ -321,6 +327,19 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
 
     out.push_str("</svg>");
     out
+}
+
+/// A tile inside the borders that it shares with the tiles beside it.
+fn tile(rect: &Rect, (cw, ch): (f32, f32), fill: &str, stroke: &str, weight: f32) -> String {
+    let gap = ch * 0.05;
+    format!(
+        r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{:.1}" fill="{fill}" stroke="{stroke}" stroke-width="{weight:.2}"/>"#,
+        (rect.x as f32 + 0.5) * cw + gap,
+        (rect.y as f32 + 0.5) * ch + gap,
+        (rect.w as f32 - 1.0) * cw - 2.0 * gap,
+        (rect.h as f32 - 1.0) * ch - 2.0 * gap,
+        ch * 0.15,
+    )
 }
 
 /// One mark of a chart, as the character renderer places it.
@@ -432,6 +451,16 @@ fn draw_mark(
             for (n, line) in lines.iter().enumerate() {
                 let x = (rect.x as f32 + rect.w as f32 / 2.0) * cw;
                 text(out, x, (rect.y as f32 + 1.5 + n as f32) * ch, Hold::Middle, fill, true, line);
+            }
+            Ok(())
+        }
+        Shape::Tile { rect, lines } => {
+            let tint = ink_color(mark, Some(selected)).unwrap_or(ink);
+            let fill = mix(background, tint, if is_selected { 0.3 } else { 0.18 });
+            out.push_str(&tile(rect, (cw, ch), &hex(fill), &hex(mix(background, tint, 0.55)), ch * 0.05));
+            for (n, line) in lines.iter().enumerate() {
+                let y = (rect.y as f32 + 1.5 + n as f32) * ch;
+                text(out, (rect.x as f32 + 1.6) * cw, y, Hold::Start, fill, n == 0, line);
             }
             Ok(())
         }

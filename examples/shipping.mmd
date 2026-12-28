@@ -1,0 +1,17 @@
+c4-beta container
+  title Shipping
+  direction TB
+  person packer "Packer" "Packs orders in the warehouse."
+  softwareSystem shipping "Shipping" "Gets orders to customers." {
+    container app "Scanner app" "Shows what to pack next." "Kotlin"
+    container jobs "Orders to pack" "Filled when an order is paid." "Kafka" :::queue
+    container planner "Planner" "Picks the courier for each parcel." "Rust" instances "2..4"
+    container parcels "Parcels" "Where each parcel is." "Postgres" :::database
+  }
+  softwareSystem courier "Courier" "Collects twice a day." :::external
+
+  packer --> app : "Scans with"
+  app --> jobs : "Takes from" "gRPC"
+  jobs --> planner : "Feeds"
+  planner --> parcels : "Writes" "SQL"
+  planner <--> courier : "Books" "HTTPS"

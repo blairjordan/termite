@@ -1,7 +1,7 @@
 //! Mind maps: a tree that grows to the right, or down the page where it is
 //! narrow.
 
-use super::{unique, widest, wrap, Chart, Ink, Shape, Sheet};
+use super::{shape, unique, widest, wrap, Chart, Ink, Shape, Sheet};
 use crate::layout::{Family, Layout, Rect};
 use crate::mermaid::words;
 use crate::spec::{Arrow, Edge, Node, Spec, Stroke};
@@ -46,16 +46,6 @@ impl Reader {
         self.chart.parent.push(parent);
         Ok(())
     }
-}
-
-/// The id of a node and the label in its shape, such as `id((label))`.
-fn shape(text: &str) -> (&str, &str) {
-    const SHAPES: [(&str, &str); 6] =
-        [("((", "))"), ("))", "(("), ("{{", "}}"), ("(", ")"), (")", "("), ("[", "]")];
-    let Some(at) = text.find(['(', ')', '[', '{']) else { return (text, text) };
-    let (id, rest) = text.split_at(at);
-    let inside = |&(open, close): &(&str, &str)| rest.strip_prefix(open)?.strip_suffix(close);
-    SHAPES.iter().find_map(inside).map_or((text, text), |label| (id.trim(), label))
 }
 
 impl super::Reader for Reader {

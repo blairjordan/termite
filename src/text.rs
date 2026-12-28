@@ -134,11 +134,22 @@ impl Canvas {
         self.put(right, bottom, corner_d, border, is_selected);
     }
 
-    /// Joins the cells of a mark that is a line, before any are settled.
+    /// Joins the cells of a mark that is a line or has one round it, before any
+    /// are settled.
     fn draw_line(&mut self, mark: &Mark, selected: Option<usize>) {
-        let color = ink_color(mark, selected).unwrap_or(EDGE);
-        if let Shape::Line { from, to, stroke } = &mark.shape {
-            self.trace(path_cells(&[*from, *to]), *stroke, color);
+        match &mark.shape {
+            Shape::Line { from, to, stroke } => {
+                let color = ink_color(mark, selected).unwrap_or(EDGE);
+                self.trace(path_cells(&[*from, *to]), *stroke, color);
+            }
+            Shape::Tile { rect: Rect { x, y, w, h }, .. } => {
+                let is_selected = mark.node.is_some() && mark.node == selected;
+                let (right, bottom) = (x + w - 1, y + h - 1);
+                let round = [(*x, *y), (right, *y), (right, bottom), (*x, bottom), (*x, *y)];
+                let color = if is_selected { ACCENT } else { FRAME };
+                self.trace(path_cells(&round), Stroke::Solid, color);
+            }
+            _ => {}
         }
     }
 
@@ -190,6 +201,12 @@ impl Canvas {
                     for (n, line) in lines.iter().enumerate() {
                         let x = rect.x + (rect.w - line.width() as i32) / 2;
                         self.write(x, rect.y + 1 + n as i32, line, color, true);
+                    }
+                }
+                Shape::Tile { rect, lines } => {
+                    for (n, line) in lines.iter().enumerate() {
+                        let color = if n == 0 || is_selected { color } else { Some(MUTED) };
+                        self.write(rect.x + 2, rect.y + 1 + n as i32, line, color, n == 0);
                     }
                 }
                 Shape::Bar { x, y, length } => {
@@ -378,8 +395,12 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
             }
         }
     }
-    for mark in layout.marks.iter().flatten() {
-        canvas.draw_line(mark, selected);
+    // The selected one goes last here too, as tiles share their borders.
+    for is_lit in [false, true] {
+        let is_lit = |mark: &&Mark| (mark.node.is_some() && mark.node == selected) == is_lit;
+        for mark in layout.marks.iter().flatten().filter(is_lit) {
+            canvas.draw_line(mark, selected);
+        }
     }
     canvas.settle_lines();
     for frame in layout.frames.iter().filter(|frame| !frame.title.is_empty()) {

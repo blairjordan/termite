@@ -3,7 +3,7 @@
 use crate::fit::{self, Fitted};
 use crate::layout::{self, Heading, Layout};
 use crate::pixels::{Painter, View, DARK};
-use crate::spec::{Inside, Spec};
+use crate::spec::Spec;
 use crate::text;
 use crate::theme::{kind_color, Rgb, ACCENT, MUTED};
 use anyhow::Result;
@@ -92,8 +92,8 @@ impl Level {
         self.spec.nodes[self.selected].label()
     }
 
-    fn inside(&self) -> Option<&Inside> {
-        self.spec.nodes[self.selected].inside.as_ref()
+    fn has_inside(&self) -> bool {
+        self.spec.nodes[self.selected].inside.is_some()
     }
 }
 
@@ -122,8 +122,8 @@ impl App {
 
     /// Opens the diagram of the selected node; `false` where it has none.
     fn open(&mut self) -> bool {
-        let Some(inside) = self.now.inside() else { return false };
-        match inside.read(&self.now.folder) {
+        let Some(opened) = self.now.spec.open(self.now.selected, &self.now.folder) else { return false };
+        match opened {
             Ok((mut spec, folder)) => {
                 spec.title.get_or_insert_with(|| self.now.label().to_string());
                 let level = Level::new(spec, folder, 0);
@@ -198,10 +198,7 @@ impl App {
 
     fn keys(&self) -> String {
         let mut keys = " ←↑↓→ move   tab next".to_string();
-        keys.push_str(match self.now.inside() {
-            Some(_) => "   enter open   space pick",
-            None => "   enter pick",
-        });
+        keys.push_str(if self.now.has_inside() { "   enter open   space pick" } else { "   enter pick" });
         keys.push_str(if self.above.is_empty() { "   q close" } else { "   esc back   q close" });
         if self.pixels.is_some() {
             keys.push_str(if self.is_pixel { "   m characters   +/- zoom" } else { "   m pixels" });
@@ -360,7 +357,7 @@ impl App {
                 Span::styled(format!("{arrow} "), Style::new().fg(rgb(ACCENT))),
                 Span::raw(spec.name_of(other)),
             ];
-            for words in edge.label.iter().cloned().chain(edge.counts()) {
+            for words in edge.label.iter().cloned().chain(edge.counts()).chain(edge.detail.clone()) {
                 spans.push(Span::styled(format!("  {words}"), quiet));
             }
             links.push(Line::from(spans));

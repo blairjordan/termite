@@ -12,7 +12,7 @@
 //! others apart, so that they meet only by crossing. `groups` keeps the
 //! members of a group in a box of their own.
 
-use crate::charts::Mark;
+use crate::charts::{Mark, Shape};
 use crate::groups::{Item, Rules, Tree};
 use crate::spec::{Arrow, Direction, Edge, Head, Node, Spec, Stroke, OPENS};
 use crate::tracks::{self, Net};
@@ -1618,10 +1618,38 @@ fn order_ranks(ranks: &mut [Vec<usize>], up: &[Vec<usize>], down: &[Vec<usize>],
     ranks.clone_from_slice(&best);
 }
 
+/// The tile over the border from this one, nearest to its middle, or else the
+/// nearest thing that way.
+fn tile_beside(nodes: &[Rect], from: usize, heading: Heading) -> Option<usize> {
+    // Each as a start and an end along the way, and a start and an end across.
+    let turned = |rect: &Rect| {
+        let (across, down) = ((rect.x, rect.x + rect.w - 1), (2 * rect.y, 2 * (rect.y + rect.h - 1)));
+        match heading {
+            Heading::Right => (across, down),
+            Heading::Left => ((-across.1, -across.0), down),
+            Heading::Down => (down, across),
+            Heading::Up => ((-down.1, -down.0), across),
+        }
+    };
+    let (along, side) = turned(&nodes[from]);
+    let others = nodes.iter().enumerate().filter(|&(at, _)| at != from);
+    let ahead = others.filter_map(|(at, rect)| {
+        let (to, other) = turned(rect);
+        let gap = to.0 - along.1;
+        let aside = (other.0 - side.1).max(side.0 - other.1).max(0);
+        let off = (other.0 + other.1 - side.0 - side.1).abs();
+        (gap >= 0).then_some((gap + 2 * aside, off, at))
+    });
+    ahead.min().map(|(_, _, at)| at)
+}
+
 /// The node the selection moves to from `from` when an arrow key is pressed.
 pub fn neighbor(layout: &Layout, from: usize, heading: Heading) -> Option<usize> {
     if let Some(family) = &layout.family {
         return family.neighbor(&layout.nodes, from, heading);
+    }
+    if layout.marks.iter().flatten().any(|mark| matches!(mark.shape, Shape::Tile { .. })) {
+        return tile_beside(&layout.nodes, from, heading);
     }
     // A cell is about twice as tall as it is wide.
     let point = |rect: &Rect| {
@@ -1806,6 +1834,7 @@ mod tests {
                         arrow: [None, Some(Arrow::Both), Some(Arrow::None), Some(Arrow::Back)][pick(4)],
                         head: [Head::Arrow, Head::Triangle][pick(2)],
                         stroke: [Stroke::Solid, Stroke::Dotted, Stroke::Thick][pick(3)],
+                        ..Edge::default()
                     });
                 }
                 spec
