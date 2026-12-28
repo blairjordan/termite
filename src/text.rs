@@ -1,17 +1,15 @@
 //! The diagram drawn in box-drawing characters, for any terminal.
 
-use crate::layout::{clip, kind_of, label_lines, rows_of, Heading, Layout};
-use crate::spec::Spec;
+use crate::layout::{
+    clip, kind_of, label_lines, label_top, loop_of, rows_of, Heading, Layout, Route, DOWN, LEFT,
+    RIGHT, UP, MAX_LABEL,
+};
+use crate::spec::{Spec, Stroke};
 use crate::theme::{hex, kind_color, Rgb, ACCENT, EDGE, MUTED};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthChar;
-
-const UP: u8 = 1;
-const DOWN: u8 = 2;
-const LEFT: u8 = 4;
-const RIGHT: u8 = 8;
 
 #[derive(Clone, Copy)]
 struct Cell {
@@ -21,6 +19,10 @@ struct Cell {
     is_bold: bool,
     /// Which neighbours an edge joins this cell to.
     joins: u8,
+    /// Whether an edge turns or ends here: where none does, lines both ways
+    /// are edges that cross and not edges that meet.
+    is_joint: bool,
+    stroke: Stroke,
 }
 
 /// Text of one colour.
@@ -47,26 +49,38 @@ pub struct Canvas {
     cells: Vec<Cell>,
 }
 
-fn line_char(joins: u8) -> char {
-    match joins {
-        0 => ' ',
-        j if j == UP | DOWN || j == UP || j == DOWN => '│',
-        j if j == LEFT | RIGHT || j == LEFT || j == RIGHT => '─',
-        j if j == DOWN | RIGHT => '╭',
-        j if j == DOWN | LEFT => '╮',
-        j if j == UP | RIGHT => '╰',
-        j if j == UP | LEFT => '╯',
-        j if j == UP | DOWN | RIGHT => '├',
-        j if j == UP | DOWN | LEFT => '┤',
-        j if j == LEFT | RIGHT | DOWN => '┬',
-        j if j == LEFT | RIGHT | UP => '┴',
-        _ => '┼',
+fn line_char(joins: u8, stroke: Stroke) -> char {
+    let shape = match joins {
+        0 => return ' ',
+        j if j & (LEFT | RIGHT) == 0 => 0,
+        j if j & (UP | DOWN) == 0 => 1,
+        j if j == DOWN | RIGHT => 2,
+        j if j == DOWN | LEFT => 3,
+        j if j == UP | RIGHT => 4,
+        j if j == UP | LEFT => 5,
+        j if j == UP | DOWN | RIGHT => 6,
+        j if j == UP | DOWN | LEFT => 7,
+        j if j == LEFT | RIGHT | DOWN => 8,
+        j if j == LEFT | RIGHT | UP => 9,
+        _ => 10,
+    };
+    match stroke {
+        Stroke::Solid => ['│', '─', '╭', '╮', '╰', '╯', '├', '┤', '┬', '┴', '┼'][shape],
+        Stroke::Dotted => ['┆', '┄', '╭', '╮', '╰', '╯', '├', '┤', '┬', '┴', '┼'][shape],
+        Stroke::Thick => ['┃', '━', '┏', '┓', '┗', '┛', '┣', '┫', '┳', '┻', '╋'][shape],
     }
 }
 
 impl Canvas {
     fn new(width: i32, height: i32) -> Self {
-        let blank = Cell { ch: ' ', color: None, is_bold: false, joins: 0 };
+        let blank = Cell {
+            ch: ' ',
+            color: None,
+            is_bold: false,
+            joins: 0,
+            is_joint: false,
+            stroke: Stroke::Solid,
+        };
         Canvas {
             width,
             height,
@@ -81,7 +95,7 @@ impl Canvas {
 
     fn put(&mut self, x: i32, y: i32, ch: char, color: Option<Rgb>, is_bold: bool) {
         if let Some(cell) = self.cell(x, y) {
-            *cell = Cell { ch, color, is_bold, joins: 0 };
+            *cell = Cell { ch, color, is_bold, joins: 0, is_joint: false, stroke: Stroke::Solid };
         }
     }
 
@@ -93,42 +107,29 @@ impl Canvas {
         }
     }
 
-    /// Joins the cells along a right-angled path.
-    fn trace(&mut self, corners: &[(i32, i32)], color: Rgb) {
-        for pair in corners.windows(2) {
-            let (mut x, mut y) = pair[0];
-            let (step_x, step_y) = ((pair[1].0 - x).signum(), (pair[1].1 - y).signum());
-            while (x, y) != pair[1] {
-                let (ahead, behind) = match (step_x, step_y) {
-                    (1, _) => (RIGHT, LEFT),
-                    (-1, _) => (LEFT, RIGHT),
-                    (_, 1) => (DOWN, UP),
-                    _ => (UP, DOWN),
-                };
-                if let Some(cell) = self.cell(x, y) {
-                    cell.joins |= ahead;
-                    cell.color = Some(color);
-                }
-                x += step_x;
-                y += step_y;
-                if let Some(cell) = self.cell(x, y) {
-                    cell.joins |= behind;
-                    cell.color = Some(color);
-                }
-            }
-        }
-        // A path of one cell still shows.
-        if let [only] = corners {
-            if let Some(cell) = self.cell(only.0, only.1) {
+    /// Joins the cells along an edge's path.
+    fn trace(&mut self, route: &Route, stroke: Stroke, color: Rgb) {
+        for ((x, y), joins) in route.cells() {
+            let Some(cell) = self.cell(x, y) else { continue };
+            let is_level = joins == LEFT | RIGHT;
+            let is_joint = !is_level && joins != UP | DOWN;
+            // Where two edges cross, the upright one is drawn whole.
+            let is_under = is_level && !cell.is_joint && cell.joins & (UP | DOWN) != 0;
+            if !is_under {
                 cell.color = Some(color);
+                cell.stroke = stroke;
             }
+            cell.joins |= joins;
+            cell.is_joint |= is_joint;
         }
     }
 
     fn settle_lines(&mut self) {
         for cell in &mut self.cells {
             if cell.joins != 0 {
-                cell.ch = line_char(cell.joins);
+                let is_crossing = !cell.is_joint && cell.joins == UP | DOWN | LEFT | RIGHT;
+                let joins = if is_crossing { UP | DOWN } else { cell.joins };
+                cell.ch = line_char(joins, cell.stroke);
             }
         }
     }
@@ -217,7 +218,8 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
     for is_lit in [false, true] {
         for route in &layout.routes {
             if is_incident(route.edge) == is_lit {
-                canvas.trace(&route.corners, if is_lit { ACCENT } else { EDGE });
+                let stroke = spec.edges[route.edge].stroke;
+                canvas.trace(route, stroke, if is_lit { ACCENT } else { EDGE });
             }
         }
     }
@@ -228,32 +230,24 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
             if is_incident(route.edge) != is_lit {
                 continue;
             }
-            let ((x, y), heading) = route.arrow;
-            let head = match heading {
-                Heading::Up => '▲',
-                Heading::Down => '▼',
-                Heading::Left => '◀',
-                Heading::Right => '▶',
-            };
-            canvas.put(x, y, head, Some(if is_lit { ACCENT } else { EDGE }), false);
+            let color = Some(if is_lit { ACCENT } else { EDGE });
+            for &((x, y), heading) in &route.arrows {
+                let head = match heading {
+                    Heading::Up => '▲',
+                    Heading::Down => '▼',
+                    Heading::Left => '◀',
+                    Heading::Right => '▶',
+                };
+                canvas.put(x, y, head, color, false);
+            }
+            let color = Some(if is_lit { ACCENT } else { MUTED });
+            for ((x, y), count) in &route.counts {
+                canvas.write(*x, *y, count, color, false);
+            }
+            if let (Some((x, y)), Some(label)) = (route.label_at, &spec.edges[route.edge].label) {
+                canvas.write(x, y, &clip(label, MAX_LABEL), color, false);
+            }
         }
-    }
-
-    // A label that would land on another moves up a row.
-    let mut taken: Vec<(i32, i32, i32)> = Vec::new();
-    for route in &layout.routes {
-        let (Some((x, mut y)), Some(label)) = (route.label_at, &spec.edges[route.edge].label)
-        else {
-            continue;
-        };
-        let label = clip(label, 40);
-        let end = x + unicode_width::UnicodeWidthStr::width(label.as_str()) as i32;
-        while taken.iter().any(|&(left, right, row)| row == y && x <= right && left <= end) {
-            y -= 1;
-        }
-        taken.push((x, end, y));
-        let is_lit = is_incident(route.edge);
-        canvas.write(x, y, &label, Some(if is_lit { ACCENT } else { MUTED }), false);
     }
 
     for (i, node) in spec.nodes.iter().enumerate() {
@@ -289,18 +283,23 @@ pub fn draw(spec: &Spec, layout: &Layout, selected: Option<usize>) -> Canvas {
             canvas.write(left + 2, top, &format!(" {kind} "), Some(tint), false);
         }
 
+        if let Some(own) = loop_of(spec, i) {
+            canvas.write(left + 2, bottom, &format!(" {own} "), Some(MUTED), false);
+        }
+
         let label = label_lines(node);
+        let label_at = label_top(node, &rect);
         for (n, line) in label.iter().enumerate() {
             let width = unicode_width::UnicodeWidthStr::width(line.as_str()) as i32;
             canvas.write(
                 left + (rect.w - width) / 2,
-                top + 1 + n as i32,
+                label_at + n as i32,
                 line,
                 is_selected.then_some(ACCENT),
                 true,
             );
         }
-        let rule = top + 1 + label.len() as i32;
+        let rule = label_at + label.len() as i32;
 
         let rows = rows_of(node);
         if !rows.is_empty() {

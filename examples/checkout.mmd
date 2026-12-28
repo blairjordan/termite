@@ -1,0 +1,20 @@
+---
+title: Checkout
+---
+flowchart TD
+    web[Web app]:::client -->|HTTPS| api[API gateway]
+    api --> orders[Orders]
+    api -->|verify| auth[Auth]
+    orders --> paid{Paid?}
+    paid -->|yes| db[(Orders DB)]
+    paid -.->|no, retry| orders
+    orders ==>|publish| events[Events]:::queue
+
+    %% kind api: service
+    %% kind orders: service
+    %% kind auth: service
+    %% detail web: The shop itself. It talks only to the API gateway.
+    %% detail api: Checks the token, limits the rate, then routes the call.
+    %% detail orders: Owns an order from the basket to the delivery.
+    %% detail orders: A retry keeps the same idempotency key.
+    %% detail db: Postgres, with one row per order.

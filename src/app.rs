@@ -179,6 +179,9 @@ impl App {
             tag.push(Span::styled(kind.clone(), Style::new().fg(tint)));
         }
         lines.push(Line::from(tag));
+        if let Some(group) = &node.group {
+            lines.push(Line::styled(format!("in {group}"), quiet));
+        }
         if let Some(detail) = &node.detail {
             lines.push(Line::default());
             lines.extend(detail.lines().map(|line| Line::raw(line.to_string())));
@@ -206,8 +209,8 @@ impl App {
                 Span::styled(format!("{arrow} "), Style::new().fg(rgb(ACCENT))),
                 Span::raw(name(other)),
             ];
-            if let Some(label) = &edge.label {
-                spans.push(Span::styled(format!("  {label}"), quiet));
+            for words in edge.label.iter().cloned().chain(edge.counts()) {
+                spans.push(Span::styled(format!("  {words}"), quiet));
             }
             links.push(Line::from(spans));
         }

@@ -1,8 +1,10 @@
 [package]
 name = "termite"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Keyboard-navigable diagrams in the terminal"
+license = "MIT"
+repository = "https://github.com/blairjordan/termite"
 
 [dependencies]
 anyhow = "1"
@@ -17,3 +19,4 @@ unicode-width = "0.2"
 
 [profile.release]
 opt-level = 3
+strip = true

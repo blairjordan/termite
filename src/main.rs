@@ -3,10 +3,12 @@
 mod app;
 mod fit;
 mod layout;
+mod mermaid;
 mod pixels;
 mod spec;
 mod text;
 mod theme;
+mod tracks;
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
@@ -25,12 +27,12 @@ struct Cli {
 enum Command {
     /// Open the diagram and move between its nodes with the arrow keys.
     View {
-        /// A JSON diagram, or `-` for standard input.
+        /// A diagram as JSON or Mermaid, or `-` for standard input.
         spec: String,
         /// The id of the node selected at the start.
         #[arg(long)]
         select: Option<String>,
-        /// Where to write `{ action, selected }` when the viewer closes.
+        /// Where to write `{ action, selected, label }` when the viewer closes.
         #[arg(long)]
         result: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "auto")]
@@ -92,12 +94,15 @@ fn main() -> Result<()> {
         Command::View { spec, select, result, mode } => {
             let spec = read_spec(&spec)?;
             let selected = selection(&spec, select.as_deref())?;
-            let ids: Vec<String> = spec.nodes.iter().map(|node| node.id.clone()).collect();
+            let names: Vec<(String, String)> =
+                spec.nodes.iter().map(|node| (node.id.clone(), node.label().to_string())).collect();
             let outcome = app::run(spec, selected, mode)?;
             if let Some(path) = result {
+                let (id, label) = &names[outcome.selected];
                 let answer = serde_json::json!({
                     "action": outcome.action,
-                    "selected": ids[outcome.selected],
+                    "selected": id,
+                    "label": label,
                 });
                 std::fs::write(&path, answer.to_string())
                     .with_context(|| format!("cannot write {}", path.display()))?;

@@ -61,6 +61,12 @@ fn reduced(spec: &Spec, width: usize, has_edge_labels: bool) -> Spec {
             .take()
             .filter(|_| has_edge_labels)
             .map(|label| clip(&label, EDGE_LABEL));
+        if !has_edge_labels {
+            // Without its counts an edge still has the ends it was drawn with.
+            edge.arrow = Some(edge.arrow());
+            edge.from_count = None;
+            edge.to_count = None;
+        }
     }
     spec
 }
@@ -101,8 +107,9 @@ fn list(spec: &Spec, selected: Option<usize>, width: usize) -> Vec<Vec<Run>> {
             let target = clip(target, width.saturating_sub(5));
             let room = width.saturating_sub(5 + target.width() + 2);
             let mut line = vec![run(branch.into(), Some(EDGE), false), run(target, None, false)];
-            if let Some(label) = edge.label.as_ref().filter(|_| room > 3) {
-                line.push(run(format!("  {}", clip(label, room)), Some(MUTED), false));
+            let words: Vec<String> = edge.label.iter().cloned().chain(edge.counts()).collect();
+            if !words.is_empty() && room > 3 {
+                line.push(run(format!("  {}", clip(&words.join("  "), room)), Some(MUTED), false));
             }
             lines.push(line);
         }

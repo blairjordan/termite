@@ -1,8 +1,10 @@
 //! The diagram drawn as pixels: an SVG built from the layout, rasterised by
 //! resvg, for terminals with a graphics protocol.
 
-use crate::layout::{clip, kind_of, label_of, rows_of, Heading, Layout, Port};
-use crate::spec::{Direction, Spec};
+use crate::layout::{
+    clip, kind_of, label_of, label_top, loop_of, rows_of, Heading, Layout, Port, MAX_LABEL,
+};
+use crate::spec::{Direction, Spec, Stroke};
 use crate::text::is_incident;
 use crate::theme::{hex, kind_color, mix, Rgb, ACCENT, EDGE};
 use anyhow::{anyhow, Result};
@@ -78,7 +80,13 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
                 continue;
             }
             let color = hex(if is_lit { ACCENT } else { mix(EDGE, background, 0.15) });
-            let stroke = if is_lit { ch * 0.13 } else { ch * 0.08 };
+            let line = spec.edges[route.edge].stroke;
+            let weight = if line == Stroke::Thick { 2.0 } else { 1.0 };
+            let stroke = weight * if is_lit { ch * 0.13 } else { ch * 0.08 };
+            let dashes = match line {
+                Stroke::Dotted => format!(r#" stroke-dasharray="{:.1} {:.1}""#, ch * 0.15, ch * 0.3),
+                _ => String::new(),
+            };
             let mut path = String::new();
             for (n, &(from, to)) in route.curves.iter().enumerate() {
                 let (sx, sy) = place(from, true);
@@ -94,36 +102,55 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
             }
             let _ = write!(
                 out,
-                r#"<path d="{path}" fill="none" stroke="{color}" stroke-width="{stroke:.2}" stroke-linecap="round"/>"#
+                r#"<path d="{path}" fill="none" stroke="{color}" stroke-width="{stroke:.2}" stroke-linecap="round"{dashes}/>"#
             );
 
             let first = route.curves[0].0;
             let last = route.curves[route.curves.len() - 1].1;
             let size = ch * 0.42;
-            let (tip, along, across) = match route.arrow.1 {
-                Heading::Down => (place(last, false), (0.0, -1.0), (1.0, 0.0)),
-                Heading::Right => (place(last, false), (-1.0, 0.0), (0.0, 1.0)),
-                Heading::Up => (place(first, true), (0.0, 1.0), (1.0, 0.0)),
-                Heading::Left => (place(first, true), (1.0, 0.0), (0.0, 1.0)),
-            };
-            let base = (tip.0 + along.0 * size, tip.1 + along.1 * size);
-            let half = size * 0.55;
+            for (_, heading) in &route.arrows {
+                let (tip, along, across) = match heading {
+                    Heading::Down => (place(last, false), (0.0, -1.0), (1.0, 0.0)),
+                    Heading::Right => (place(last, false), (-1.0, 0.0), (0.0, 1.0)),
+                    Heading::Up => (place(first, true), (0.0, 1.0), (1.0, 0.0)),
+                    Heading::Left => (place(first, true), (1.0, 0.0), (0.0, 1.0)),
+                };
+                let base = (tip.0 + along.0 * size, tip.1 + along.1 * size);
+                let half = size * 0.55;
+                let _ = write!(
+                    out,
+                    r#"<polygon points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="{color}"/>"#,
+                    tip.0,
+                    tip.1,
+                    base.0 + across.0 * half,
+                    base.1 + across.1 * half,
+                    base.0 - across.0 * half,
+                    base.1 - across.1 * half,
+                );
+            }
+        }
+    }
+
+    for route in &layout.routes {
+        let is_lit = is_incident(spec, route.edge, selected);
+        for ((x, y), count) in &route.counts {
+            // Left to right the line runs through the count's row: write above.
+            let raise = if is_down { 0.0 } else { ch * 0.45 };
             let _ = write!(
                 out,
-                r#"<polygon points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="{color}"/>"#,
-                tip.0,
-                tip.1,
-                base.0 + across.0 * half,
-                base.1 + across.1 * half,
-                base.0 - across.0 * half,
-                base.1 - across.1 * half,
+                r#"<text x="{:.1}" y="{:.1}" font-family="{SANS}" font-size="{:.1}" fill="{}">{}</text>"#,
+                *x as f32 * cw + cw * 0.2,
+                (*y as f32 + 0.7) * ch - raise,
+                ch * 0.6,
+                hex(if is_lit { ACCENT } else { quiet }),
+                escape(count),
             );
         }
     }
 
     for route in &layout.routes {
         let Some(label) = &spec.edges[route.edge].label else { continue };
-        let label = clip(label, 40);
+        let label = clip(label, MAX_LABEL);
         let (from, to) = route.curves[route.curves.len() - 1];
         let (start, end) = (place(from, true), place(to, false));
         let (x, y) = ((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0);
@@ -183,12 +210,23 @@ pub fn svg(spec: &Spec, layout: &Layout, selected: usize, cell: (f32, f32), back
                 escape(&kind.to_uppercase()),
             );
         }
+        if let Some(own) = loop_of(spec, i) {
+            let _ = write!(
+                out,
+                r#"<text x="{:.1}" y="{:.1}" font-family="{SANS}" font-size="{:.1}" fill="{}">{}</text>"#,
+                x + cw * 0.9,
+                y + h - ch * 0.15,
+                ch * 0.46,
+                hex(quiet),
+                escape(&own),
+            );
+        }
         let size = ch * 0.78;
         let _ = write!(
             out,
             r#"<text x="{:.1}" y="{:.1}" font-family="{SANS}" font-size="{size:.1}" font-weight="bold" text-anchor="middle" fill="{}">{}</text>"#,
             (rect.x as f32 + rect.w as f32 / 2.0) * cw,
-            (rect.y as f32 + 1.5) * ch + size * 0.36,
+            (label_top(node, &rect) as f32 + 0.5) * ch + size * 0.36,
             hex(ink),
             escape(&label_of(node)),
         );
