@@ -14,6 +14,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::{Image, Resize};
@@ -388,13 +389,22 @@ fn is_inside_multiplexer() -> bool {
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
+/// The milliseconds to wait for a terminal to say what it can draw. One that
+/// answers does so at once, also over a slow line.
+const ANSWER: i32 = 500;
+
 /// What the terminal can draw, and whether to start with pixels.
 fn pixels_for(mode: Mode) -> (Option<Pixels>, bool) {
     if mode == Mode::Text {
         return (None, false);
     }
     // The picker asks the terminal what it can draw, before any key is read.
-    let Ok(picker) = Picker::from_query_stdio() else {
+    let options = QueryStdioOptions {
+        timeout_ms: ANSWER,
+        terminal_background_color_osc: true,
+        ..QueryStdioOptions::default()
+    };
+    let Ok(picker) = Picker::from_query_stdio_with_options(options) else {
         return (None, false);
     };
     let is_pixel = mode == Mode::Pixels
