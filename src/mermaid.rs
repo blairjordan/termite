@@ -270,7 +270,7 @@ impl Reader {
             _ => match charts::reader(first, rest, &self.directives) {
                 Some(chart) => Ok(Kind::Chart(chart?)),
                 None => bail!(
-                    "termite draws `flowchart`, `erDiagram`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `gitGraph`, `pie`, `xychart-beta`, `mindmap`, `timeline` and `gantt`, and this diagram starts with `{first}`"
+                    "termite draws `flowchart`, `erDiagram`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `gitGraph`, `pie`, `xychart-beta`, `mindmap`, `timeline`, `gantt`, `kanban`, `treemap`, `quadrantChart`, `C4Context` and its kin, and `c4-beta`, and this diagram starts with `{first}`"
                 ),
             },
         }
@@ -664,6 +664,37 @@ pub fn split_word(text: &str) -> (&str, &str) {
     }
 }
 
+/// The fields up to a `}`, and what follows it; `None` where there is none.
+pub fn fields(inside: &str) -> Option<(Vec<(String, String)>, &str)> {
+    let mut quote = None;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (at, c) in inside.char_indices() {
+        if quote.is_some() {
+            if quote == Some(c) {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            // A `'` inside a word is not a quote.
+            '"' => quote = Some(c),
+            '\'' if inside[start..at].trim_end().ends_with(':') => quote = Some(c),
+            ',' | '}' | '\n' => {
+                if let Some((name, value)) = inside[start..at].split_once(':') {
+                    parts.push((name.trim().to_string(), words(value)));
+                }
+                start = at + 1;
+                if c == '}' {
+                    return Some((parts, &inside[start..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// What is left of a flowchart line.
 struct Cursor<'a> {
     rest: &'a str,
@@ -749,24 +780,9 @@ impl<'a> Cursor<'a> {
     /// The fields of `@{ shape: cyl, label: "Orders" }`.
     fn fields(&mut self) -> Result<Option<Vec<(String, String)>>> {
         let Some(inside) = self.rest.strip_prefix("@{") else { return Ok(None) };
-        let mut is_quoted = false;
-        let mut start = 0;
-        let mut parts = Vec::new();
-        for (at, c) in inside.char_indices() {
-            is_quoted ^= c == '"';
-            if is_quoted || !matches!(c, ',' | '}' | '\n') {
-                continue;
-            }
-            if let Some((name, value)) = inside[start..at].split_once(':') {
-                parts.push((name.trim().to_string(), words(value)));
-            }
-            start = at + 1;
-            if c == '}' {
-                self.rest = &inside[start..];
-                return Ok(Some(parts));
-            }
-        }
-        bail!("a `@{{` is not closed")
+        let (parts, rest) = fields(inside).context("a `@{` is not closed")?;
+        self.rest = rest;
+        Ok(Some(parts))
     }
 
     /// The link before the next node; `None` is one that is not drawn.

@@ -1,7 +1,7 @@
 //! Pie charts. A round pie is hard to read in characters, so each slice is a
 //! bar beside its share.
 
-use super::{number, widest, Chart, Ink, Shape, Sheet};
+use super::{number, share_of, widest, Chart, Ink, Shape, Sheet};
 use crate::layout::{clip, Layout, Rect};
 use crate::mermaid::{split_word, words};
 use crate::spec::{Node, Spec};
@@ -72,10 +72,6 @@ impl super::Reader for Reader {
         spec.chart = Some(Chart::Pie(self.chart));
         Ok(())
     }
-}
-
-fn share_of(value: f64, total: f64) -> String {
-    format!("{:.1}%", value / total * 100.0)
 }
 
 const BAR: i32 = 40;

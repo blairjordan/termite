@@ -1,0 +1,38 @@
+C4Context
+  title Internet banking
+  Person(customer, "Customer", "Has one or more accounts with the bank.")
+  Enterprise_Boundary(bank, "The bank") {
+    System(banking, "Internet banking", "Shows balances and makes payments.")
+    SystemDb(core, "Core banking", "Holds customers, accounts and payments.")
+  }
+  System_Ext(mail, "Mail service", "Sends mail for the bank.")
+
+  Rel(customer, banking, "Pays, looks up", "HTTPS")
+  Rel(banking, core, "Reads, writes", "XML over HTTPS")
+  Rel(banking, mail, "Sends mail", "SMTP")
+  Rel(mail, customer, "Writes to")
+
+  %% inside banking
+  %%   C4Container
+  %%     Person(customer, "Customer", "Has one or more accounts with the bank.")
+  %%     System_Boundary(banking, "Internet banking") {
+  %%       Container(web, "Web app", "React", "Everything a customer can do.")
+  %%       Container(api, "API", "Go", "Answers the web app, as JSON.")
+  %%       ContainerDb(db, "Logins", "Postgres", "Names, hashed passwords and a log of access.")
+  %%     }
+  %%     System_Ext(core, "Core banking", "Holds customers, accounts and payments.")
+  %%     Rel(customer, web, "Uses", "HTTPS")
+  %%     Rel(web, api, "Calls", "JSON over HTTPS")
+  %%     Rel(api, db, "Reads, writes", "SQL")
+  %%     Rel(api, core, "Reads, writes", "XML over HTTPS")
+  %%     %% inside api
+  %%     %%   C4Component
+  %%     %%     Component(signin, "Sign in", "Handler", "Checks a password and starts a session.")
+  %%     %%     Component(accounts, "Accounts", "Handler", "Balances and payments.")
+  %%     %%     Component(security, "Security", "Package", "Hashes, sessions and limits.")
+  %%     %%     Component(client, "Core client", "Package", "Speaks to core banking, and tries again.")
+  %%     %%     Rel(signin, security, "Uses")
+  %%     %%     Rel(accounts, security, "Uses")
+  %%     %%     Rel(accounts, client, "Uses")
+  %%     %% end inside
+  %% end inside

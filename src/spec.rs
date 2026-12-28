@@ -98,16 +98,8 @@ pub enum Inside {
     Diagram(Box<Spec>),
     /// The name of a file, from the folder of the diagram that names it.
     File(String),
-}
-
-impl Inside {
-    /// The diagram, and the folder that the files it names are in.
-    pub fn read(&self, folder: &Path) -> Result<(Spec, PathBuf)> {
-        match self {
-            Inside::Diagram(spec) => Ok((Spec::clone(spec), folder.to_path_buf())),
-            Inside::File(name) => Spec::read(&folder.join(name)),
-        }
-    }
+    /// What the chart itself has in the node, drawn with all the room.
+    Part,
 }
 
 /// A diagram as an object, as Mermaid, or as the name of a file.
@@ -185,6 +177,9 @@ pub struct Edge {
     pub to: String,
     #[serde(default)]
     pub label: Option<String>,
+    /// More about the link, shown in the detail panel of the nodes it joins.
+    #[serde(default)]
+    pub detail: Option<String>,
     /// How many of `from` one `to` has, such as `1` or `0..*`.
     #[serde(default)]
     pub from_count: Option<String>,
@@ -262,6 +257,16 @@ impl Spec {
         Ok((spec, path.parent().unwrap_or(Path::new("")).to_path_buf()))
     }
 
+    /// The diagram a node opens into, and the folder that the files it names
+    /// are in; `None` where the node does not open.
+    pub fn open(&self, at: usize, folder: &Path) -> Option<Result<(Spec, PathBuf)>> {
+        Some(match self.nodes[at].inside.as_ref()? {
+            Inside::Diagram(spec) => Ok((Spec::clone(spec), folder.to_path_buf())),
+            Inside::File(name) => Spec::read(&folder.join(name)),
+            Inside::Part => Ok((self.chart.as_ref()?.part(self, at)?, folder.to_path_buf())),
+        })
+    }
+
     fn checked(mut self) -> Result<Self> {
         self.complete_groups()?;
         self.validate()?;
@@ -270,17 +275,21 @@ impl Spec {
 
     /// Reads every file the diagram opens into, and those they open into.
     pub fn check_files(&self, folder: &Path, seen: &mut HashSet<PathBuf>) -> Result<()> {
-        for node in &self.nodes {
-            let Some(inside) = &node.inside else { continue };
-            if let Inside::File(name) = inside {
-                // Two diagrams may open into each other.
-                let path = folder.join(name);
-                if !seen.insert(path.canonicalize().unwrap_or(path)) {
-                    continue;
+        for (at, node) in self.nodes.iter().enumerate() {
+            match &node.inside {
+                Some(Inside::File(name)) => {
+                    // Two diagrams may open into each other.
+                    let path = folder.join(name);
+                    if !seen.insert(path.canonicalize().unwrap_or(path)) {
+                        continue;
+                    }
                 }
+                // The nodes of a part are in this diagram too.
+                Some(Inside::Part) => continue,
+                _ => {}
             }
-            let (spec, folder) =
-                inside.read(folder).with_context(|| format!("inside \"{}\"", node.id))?;
+            let Some(opened) = self.open(at, folder) else { continue };
+            let (spec, folder) = opened.with_context(|| format!("inside \"{}\"", node.id))?;
             spec.check_files(&folder, seen)?;
         }
         Ok(())
@@ -411,7 +420,7 @@ mod tests {
                 {"id":"b","inside":"b.mmd"}, {"id":"c"}]}"#,
         )
         .unwrap();
-        let (inner, _) = spec.nodes[0].inside.as_ref().unwrap().read(Path::new("")).unwrap();
+        let (inner, _) = spec.open(0, Path::new("")).unwrap().unwrap();
         assert!(matches!(&inner.nodes[0].inside, Some(Inside::Diagram(pie)) if pie.chart.is_some()));
         assert!(matches!(&spec.nodes[1].inside, Some(Inside::File(_))));
         assert!(spec.nodes[2].inside.is_none());

@@ -183,6 +183,7 @@ impl Reader {
             arrow: Some(arrow),
             head: found.left.or(found.right).unwrap_or_default(),
             stroke: found.stroke,
+            ..Edge::default()
         });
         Ok(())
     }

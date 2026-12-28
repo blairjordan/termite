@@ -22,6 +22,9 @@ pub fn kind_color(kind: Option<&str>) -> Rgb {
     let Some(kind) = kind else {
         return (140, 152, 176);
     };
+    if let Some(at) = priority_series(kind) {
+        return series(at);
+    }
     let kind = kind.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| kind.contains(word));
     if has(&["db", "database", "table", "entity", "store", "cache"]) {
@@ -40,6 +43,17 @@ pub fn kind_color(kind: Option<&str>) -> Rgb {
         let hash = kind.bytes().fold(7usize, |sum, byte| sum * 31 + byte as usize);
         PALETTE[hash % PALETTE.len()]
     }
+}
+
+/// Where a kind such as `high priority` stands in the set of colours.
+pub fn priority_series(kind: &str) -> Option<usize> {
+    Some(match kind.to_lowercase().strip_suffix(" priority")? {
+        "very high" => 4,
+        "high" => 5,
+        "low" => 0,
+        "very low" => 3,
+        _ => return None,
+    })
 }
 
 /// One of a set of colours, such as those of the slices of a pie.

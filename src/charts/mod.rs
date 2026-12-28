@@ -1,21 +1,26 @@
 //! The kinds of Mermaid diagram that have a reader of their own.
 //!
-//! State and class diagrams are read as nodes and links, and `layout` places
+//! State, class and C4 diagrams are read as nodes and links, and `layout` places
 //! them. The others are a `Chart`: each lays itself out as marks, which both
 //! renderers draw.
 //!
 //! What a person can select is still a node of the `Spec`, so the keys, the
 //! detail panel and `%%` comments work the same in all of them.
 
+mod c4;
+mod c4beta;
 mod class;
 mod dates;
 mod gantt;
 mod git;
+mod kanban;
 mod mindmap;
 mod pie;
+mod quadrant;
 mod sequence;
 mod state;
 mod timeline;
+mod treemap;
 mod xy;
 
 use crate::layout::{Frame, Heading, Layout, Rect};
@@ -32,6 +37,9 @@ pub enum Chart {
     Mindmap(mindmap::Mindmap),
     Timeline(timeline::Timeline),
     Gantt(gantt::Gantt),
+    Kanban(kanban::Kanban),
+    Quadrant(quadrant::Quadrant),
+    Treemap(treemap::Treemap),
 }
 
 impl Chart {
@@ -45,6 +53,17 @@ impl Chart {
             Chart::Mindmap(chart) => chart.layout(spec, width),
             Chart::Timeline(chart) => chart.layout(spec, width),
             Chart::Gantt(chart) => chart.layout(spec, width),
+            Chart::Kanban(chart) => chart.layout(spec, width),
+            Chart::Quadrant(chart) => chart.layout(spec, width),
+            Chart::Treemap(chart) => chart.layout(spec, width),
+        }
+    }
+
+    /// What the chart has inside a node, for `Inside::Part`.
+    pub fn part(&self, spec: &Spec, node: usize) -> Option<Spec> {
+        match self {
+            Chart::Treemap(chart) => chart.part(spec, node),
+            _ => None,
         }
     }
 }
@@ -77,6 +96,12 @@ pub fn reader(name: &str, rest: &str, directives: &str) -> Option<Result<Box<dyn
         "mindmap" => boxed(mindmap::Reader::new(rest)),
         "timeline" => boxed(timeline::Reader::new(rest)),
         "gantt" => boxed(gantt::Reader::new(rest)),
+        "kanban" => boxed(kanban::Reader::new(rest)),
+        "quadrantChart" => boxed(quadrant::Reader::new(rest)),
+        "treemap" | "treemap-beta" => boxed(treemap::Reader::new(rest)),
+        "C4Context" | "C4Container" | "C4Component" | "C4Deployment" => boxed(c4::Reader::new(rest, false)),
+        "C4Dynamic" => boxed(c4::Reader::new(rest, true)),
+        "c4-beta" => boxed(c4beta::Reader::new(rest)),
         "gitGraph" => boxed(git::Reader::new(rest, directives)),
         _ => return None,
     })
@@ -128,6 +153,9 @@ pub enum Shape {
     Head { at: (i32, i32), way: Heading, tip: Tip },
     /// A node's own box around lines of text.
     Card { rect: Rect, lines: Vec<String> },
+    /// A part of an area, which shares its borders with those beside it. The
+    /// first line is its name.
+    Tile { rect: Rect, lines: Vec<String> },
     /// A bar to the right from `x`, one row high.
     Bar { x: i32, y: i32, length: f32 },
     /// A bar between two heights, `width` columns wide. Heights are rows from
@@ -229,7 +257,7 @@ impl Shape {
                 h: (from.1 - to.1).abs() + 1,
             },
             Shape::Head { at, .. } | Shape::Dot { at, .. } => Rect { x: at.0, y: at.1, w: 1, h: 1 },
-            Shape::Card { rect, .. } => *rect,
+            Shape::Card { rect, .. } | Shape::Tile { rect, .. } => *rect,
             Shape::Bar { x, y, length } => Rect { x: *x, y: *y, w: length.ceil() as i32, h: 1 },
             Shape::Column { x, width, base, tip } => {
                 let (top, bottom) = (tip.floor().min(*base as f32), tip.ceil().max(*base as f32));
@@ -253,7 +281,7 @@ impl Shape {
                 *from = (from.0 + dx, from.1 + dy);
                 *to = (to.0 + dx, to.1 + dy);
             }
-            Shape::Card { rect, .. } => (rect.x, rect.y) = (rect.x + dx, rect.y + dy),
+            Shape::Card { rect, .. } | Shape::Tile { rect, .. } => (rect.x, rect.y) = (rect.x + dx, rect.y + dy),
             Shape::Bar { x, y, .. } => (*x, *y) = (*x + dx, *y + dy),
             Shape::Column { x, base, tip, .. } => {
                 (*x, *base, *tip) = (*x + dx, *base + dy, *tip + dy as f32);
@@ -263,6 +291,16 @@ impl Shape {
             }
         }
     }
+}
+
+/// The id of a node and the label in its shape, such as `id((label))`.
+fn shape(text: &str) -> (&str, &str) {
+    const SHAPES: [(&str, &str); 8] =
+        [("(-", "-)"), ("-)", "(-"), ("((", "))"), ("))", "(("), ("{{", "}}"), ("(", ")"), (")", "("), ("[", "]")];
+    let Some(at) = text.find(['(', ')', '[', '{']) else { return (text, text) };
+    let (id, rest) = text.split_at(at);
+    let inside = |&(open, close): &(&str, &str)| rest.strip_prefix(open)?.strip_suffix(close);
+    SHAPES.iter().find_map(inside).map_or((text, text), |label| (id.trim(), label))
 }
 
 /// The longest word a line is made wider for.
@@ -308,6 +346,10 @@ fn unique(nodes: &[Node], id: String) -> String {
     (2..).map(|n| format!("{id} {n}")).find(|id| !is_taken(id)).unwrap_or(id)
 }
 
+fn share_of(value: f64, total: f64) -> String {
+    format!("{:.1}%", value / total * 100.0)
+}
+
 /// A number with no more digits than it needs.
 fn number(value: f64) -> String {
     let text = format!("{value:.2}");
@@ -332,7 +374,7 @@ mod tests {
         drawing.lines.iter().map(line).collect()
     }
 
-    const EXAMPLES: [(&str, &str); 7] = [
+    const EXAMPLES: [(&str, &str); 10] = [
         ("sequence", include_str!("../../examples/login.mmd")),
         ("git", include_str!("../../examples/release.mmd")),
         ("pie", include_str!("../../examples/languages.mmd")),
@@ -340,6 +382,9 @@ mod tests {
         ("mindmap", include_str!("../../examples/launch.mmd")),
         ("timeline", include_str!("../../examples/terminals.mmd")),
         ("gantt", include_str!("../../examples/plan.mmd")),
+        ("kanban", include_str!("../../examples/board.mmd")),
+        ("quadrant", include_str!("../../examples/priorities.mmd")),
+        ("treemap", include_str!("../../examples/disk.mmd")),
     ];
 
     #[test]
