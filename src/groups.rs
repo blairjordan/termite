@@ -34,12 +34,12 @@ impl Tree {
     }
 
     /// The groups a vertex is in, the innermost first.
-    pub fn around(&self, vertex: usize) -> Vec<usize> {
-        std::iter::successors(self.of[vertex], |&group| self.parent[group]).collect()
+    pub fn around(&self, vertex: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.of[vertex], |&group| self.parent[group])
     }
 
     pub fn is_in(&self, vertex: usize, group: usize) -> bool {
-        self.around(vertex).contains(&group)
+        self.around(vertex).any(|around| around == group)
     }
 
     pub fn members(&self, group: usize) -> Vec<usize> {
@@ -81,15 +81,14 @@ impl Tree {
     /// it leaves the first node's groups where they end, and enters the
     /// other's where they begin.
     pub fn between(&self, from: usize, to: usize, rank: usize) -> Option<usize> {
-        let (leaving, entering) = (self.around(from), self.around(to));
-        let left = leaving
-            .iter()
-            .find(|group| !entering.contains(group) && self.span[**group].1 >= rank);
-        let entered = entering
-            .iter()
-            .find(|group| !leaving.contains(group) && self.span[**group].0 <= rank);
-        let shared = leaving.iter().find(|group| entering.contains(group));
-        left.or(entered).or(shared).copied()
+        let left = self
+            .around(from)
+            .find(|&group| !self.is_in(to, group) && self.span[group].1 >= rank);
+        let entered = self
+            .around(to)
+            .find(|&group| !self.is_in(from, group) && self.span[group].0 <= rank);
+        let shared = self.around(from).find(|&group| self.is_in(to, group));
+        left.or(entered).or(shared)
     }
 
     /// How many borders stand between a group's own and its first rank, or its
@@ -124,14 +123,8 @@ impl Tree {
         // A vertex on its own, or a group and its members in this rank.
         let mut items: Vec<(f64, Option<usize>, Vec<usize>)> = Vec::new();
         for &vertex in rank {
-            let around = self.around(vertex);
-            let child = match parent {
-                None => around.last().copied(),
-                Some(parent) => {
-                    let depth = around.iter().position(|&group| group == parent).unwrap_or(0);
-                    depth.checked_sub(1).map(|at| around[at])
-                }
-            };
+            // The group just inside `parent`.
+            let child = self.around(vertex).take_while(|&group| Some(group) != parent).last();
             match items.iter_mut().find(|(_, group, _)| child.is_some() && *group == child) {
                 Some((_, _, members)) => members.push(vertex),
                 None => items.push((key[vertex], child, vec![vertex])),
@@ -183,7 +176,7 @@ impl Tree {
         let mut items = Vec::new();
         let mut open: Vec<usize> = Vec::new();
         for &vertex in rank {
-            let mut around = self.around(vertex);
+            let mut around: Vec<usize> = self.around(vertex).collect();
             around.reverse();
             while open.last().is_some_and(|group| !around.contains(group)) {
                 items.extend(open.pop().map(Item::Close));

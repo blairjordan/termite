@@ -185,8 +185,8 @@ fn ways(spec: &Spec, width: usize) -> impl Iterator<Item = Fitted> + '_ {
     }
     ways.into_iter().filter_map(move |(form, spec, room)| {
         let spec = spec();
-        let layout = layout::compute_in(&spec, room);
-        (layout.width as usize <= width).then_some(Fitted { form, spec, layout })
+        let layout = layout::compute_within(&spec, room, columns)?;
+        Some(Fitted { form, spec, layout })
     })
 }
 

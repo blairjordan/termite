@@ -578,7 +578,7 @@ fn rank_nodes(links: &[Link], tree: &Tree, sizes: &[i32], gap: i32, width: Optio
         here.sort_by_key(|&v| std::cmp::Reverse(height[v]));
         let mut pushed: Vec<usize> = Vec::new();
         for (n, &v) in here.iter().enumerate() {
-            let borders = 2 * (2 + gap) * tree.around(v).len() as i32;
+            let borders = 2 * (2 + gap) * tree.around(v).count() as i32;
             if n > 0 && used + sizes[v] + borders > width {
                 rank[v] = r + 1;
                 pushed.push(v);
@@ -621,8 +621,14 @@ pub fn compute(spec: &Spec) -> Layout {
 }
 
 pub fn compute_in(spec: &Spec, room: Room) -> Layout {
+    compute_within(spec, room, i32::MAX).expect("no drawing is wider than that")
+}
+
+/// The layout, or nothing where it is wider than `most` columns: that is often
+/// plain from the sizes of the boxes, long before they have their places.
+pub fn compute_within(spec: &Spec, room: Room, most: i32) -> Option<Layout> {
     if let Some(chart) = &spec.chart {
-        return chart.layout(spec, room.width);
+        return Some(chart.layout(spec, room.width)).filter(|layout| layout.width <= most);
     }
     let is_down = spec.direction.is_upright();
     let mut tree = Tree::new(spec);
@@ -694,6 +700,19 @@ pub fn compute_in(spec: &Spec, room: Room) -> Layout {
         .collect();
     let across: Vec<i32> = sizes.iter().map(|size| size.0).collect();
     let rank = rank_nodes(&links, &tree, &across, gap, room.width.filter(|_| is_down));
+    // Boxes in one rank stand side by side, and each rank is after the last.
+    let mut taken = vec![(0i32, 0i32); rank.iter().max().map_or(0, |last| last + 1)];
+    for (&rank, &(across, along)) in rank.iter().zip(&sizes) {
+        taken[rank] = (taken[rank].0 + across, taken[rank].1.max(along));
+    }
+    let least = if is_down {
+        taken.iter().map(|rank| rank.0).max().unwrap_or(0)
+    } else {
+        taken.iter().map(|rank| rank.1).sum()
+    };
+    if least > most {
+        return None;
+    }
     tree.set_ranks(&rank);
     let mut vertices: Vec<Vertex> = (0..count)
         .map(|i| {
@@ -768,6 +787,9 @@ pub fn compute_in(spec: &Spec, room: Room) -> Layout {
     let borders =
         place_across(spec, &links, &tree, &ranks, &up, &down, &label_gap, &mut vertices, &titles, (is_down, gap));
     let margin_across = 2;
+    if is_down && vertices.iter().any(|v| v.across_at + v.across > most) {
+        return None;
+    }
 
     // Where each link leaves its node and arrives at the other, across the flow.
     let mut leaves = vec![0i32; links.len()];
@@ -1019,7 +1041,7 @@ pub fn compute_in(spec: &Spec, room: Room) -> Layout {
         layout.turn_back(spec);
     }
     place_titles(&mut layout.frames, &layout.routes);
-    layout
+    Some(layout).filter(|layout| layout.width <= most)
 }
 
 impl Layout {
@@ -1158,9 +1180,9 @@ fn place_across(
             place(r, vertices, &|v| down[v].clone());
         }
     }
-    let both = |v: usize| -> Vec<usize> { up[v].iter().chain(&down[v]).copied().collect() };
+    let both = |v: usize| up[v].iter().chain(&down[v]).copied();
     for r in 0..ranks.len() {
-        place(r, vertices, &both);
+        place(r, vertices, &|v| both(v).collect());
     }
 
     // Whole cells, with the order and the gaps kept in all ranks at once.
@@ -1229,7 +1251,7 @@ fn place_across(
         }
         for v in 0..count {
             let middle = |n: usize| (at[n] + vertices[n].across / 2) as f64;
-            if let Some(target) = mean(both(v).into_iter().map(middle)) {
+            if let Some(target) = mean(both(v).map(middle)) {
                 at[v] = rules.moved(&at, v, target.round() as i32 - vertices[v].across / 2);
             }
         }
@@ -1495,20 +1517,21 @@ fn place_labels(
 
 /// Orders each rank to cross as few links as the sweeps can find.
 fn order_ranks(ranks: &mut [Vec<usize>], up: &[Vec<usize>], down: &[Vec<usize>], tree: &Tree) {
-    let position = |ranks: &[Vec<usize>]| -> HashMap<usize, usize> {
-        ranks
-            .iter()
-            .flat_map(|rank| rank.iter().enumerate().map(|(i, &v)| (v, i)))
-            .collect()
+    let places = |ranks: &[Vec<usize>]| -> Vec<f64> {
+        let mut at = vec![0.0; up.len()];
+        for rank in ranks {
+            rank.iter().enumerate().for_each(|(i, &v)| at[v] = i as f64);
+        }
+        at
     };
     let crossings = |ranks: &[Vec<usize>]| -> usize {
-        let at = position(ranks);
+        let at = places(ranks);
         let mut total = 0;
         for rank in ranks {
-            let links: Vec<(usize, usize)> = rank
+            let links: Vec<(f64, f64)> = rank
                 .iter()
                 .flat_map(|&v| down[v].iter().map(move |&to| (v, to)))
-                .map(|(v, to)| (at[&v], at[&to]))
+                .map(|(v, to)| (at[v], at[to]))
                 .collect();
             for (i, a) in links.iter().enumerate() {
                 for b in &links[i + 1..] {
@@ -1531,13 +1554,6 @@ fn order_ranks(ranks: &mut [Vec<usize>], up: &[Vec<usize>], down: &[Vec<usize>],
             }
         }
         members.iter().map(|all| mean(all.iter().map(|&v| share[v])).unwrap_or(0.0)).collect()
-    };
-    let places = |ranks: &[Vec<usize>]| -> Vec<f64> {
-        let mut at = vec![0.0; up.len()];
-        for rank in ranks {
-            rank.iter().enumerate().for_each(|(i, &v)| at[v] = i as f64);
-        }
-        at
     };
     let (keys, among) = (places(ranks), group_keys(ranks));
     for rank in ranks.iter_mut() {

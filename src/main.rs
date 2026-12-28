@@ -18,6 +18,12 @@ use spec::Spec;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
+/// The allocator of musl, which the Linux releases are built with, takes twice
+/// as long to fit a diagram.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
